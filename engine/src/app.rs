@@ -40,8 +40,8 @@
 //!   `poll.rs`, `emoji_picker.rs`, `emoji_browser.rs`, `emotes.rs`, `details.rs`, `doctor.rs`,
 //!   `begun.rs`.
 //! - **That a key or a click does what the user meant:** `drawn.rs`, `rows_seen.rs`, `rowguard.rs`,
-//!   `typed.rs`, `held.rs`, `once.rs`, `twice.rs`, `finger.rs`; what must be pressed twice in
-//!   `question.rs`.
+//!   `typed.rs`, `held.rs`, `once.rs`, `twice.rs`, `finger.rs`, `clicked.rs`; what must be
+//!   pressed twice in `question.rs`.
 //! - **What is told beside the chat:** `status.rs`, `notices.rs`, `title.rs`, `push.rs`.
 //! - **What is asked of the shell:** `os_request.rs`, `fs_query.rs`; for the browser's page
 //!   `page_pictures.rs`, `text_field.rs`, `selected.rs`.
@@ -56,6 +56,7 @@ mod begun;
 mod big_upload;
 mod calls;
 mod catching;
+mod clicked;
 mod code;
 mod code_colours;
 pub mod collect;
@@ -102,6 +103,7 @@ mod lists;
 mod login;
 mod logout;
 mod matrix_events;
+mod meant;
 #[cfg(test)]
 mod measure;
 mod media;
@@ -191,7 +193,7 @@ pub use drafts::{
 pub use emoji_browser::{
     BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
 };
-pub use finger::Touched;
+pub use finger::{Touch, Touched};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
 #[cfg(not(target_family = "wasm"))]
@@ -233,6 +235,7 @@ use crate::matrix::{MatrixCmd, MatrixHandle, SyncStatus};
 use crate::modal::Modal;
 use crate::model::{Message, Room};
 use crate::probes::Probes;
+use crate::scroll::controls::Controls;
 use crate::storage::Storage;
 use crate::theme::{ColorScheme, Theme};
 use crate::time::Instant;
@@ -310,9 +313,11 @@ pub struct App {
     /// Which entries stand in the rows of the last frame (see `rows_seen`).
     rows_seen: rows_seen::RowsSeen,
     /// What the finger came down on whose touch is handled as a click now (see `finger`).
-    touched: Option<finger::Touched>,
+    touched: Option<finger::Touch>,
     /// What the open window asks to be pressed again (see `question`).
     asking: question::Asking,
+    /// Which fields and buttons of the open window have a row, where not all of them have.
+    pub(crate) controls: Controls,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -533,6 +538,9 @@ pub struct App {
     pub(crate) theme_rev: u64,
     /// Bumped whenever the open room's messages change, to invalidate `row_cache`.
     pub(crate) timeline_rev: u64,
+    /// Which timeline the open conversation's messages have their ids of (`Message::id`): another
+    /// number with each one that was shown. In two timelines an id may mean two messages.
+    ids_of: u64,
     pub(crate) row_cache: Option<crate::ui::RowCache>,
     /// Encryption status and device verification.
     pub(crate) verify: crate::verify::VerifyState,
@@ -711,6 +719,7 @@ impl std::fmt::Debug for App {
             .field("help_open", &self.help_open)
             .field("modal", &self.modal)
             .field("asking", &self.asking)
+            .field("controls", &self.controls)
             .field("gallery_behind", &self.gallery_behind)
             .field("timeline_viewer", &self.timeline_viewer)
             .field("connected", &self.worker_live())
@@ -773,6 +782,7 @@ impl std::fmt::Debug for App {
             .field("color_scheme", &self.color_scheme)
             .field("theme_rev", &self.theme_rev)
             .field("timeline_rev", &self.timeline_rev)
+            .field("ids_of", &self.ids_of)
             .field("row_cache", &self.row_cache)
             .field("verify", &self.verify)
             .field("toast", &self.toast.is_some())

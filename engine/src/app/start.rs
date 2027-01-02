@@ -22,6 +22,7 @@ use crate::keymap::Keymap;
 use crate::matrix::{MatrixHandle, SyncStatus};
 use crate::model::{Room, demo_rooms};
 use crate::probes::Probes;
+use crate::scroll::controls::Controls;
 use crate::storage::Storage;
 use crate::theme::{ColorScheme, DEFAULT_THEME, Theme};
 use crate::ui::hit::HitMap;
@@ -216,6 +217,7 @@ impl App {
             rows_seen: rows_seen::RowsSeen::default(),
             touched: None,
             asking: question::Asking::default(),
+            controls: Controls::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -329,6 +331,7 @@ impl App {
             config_theme_light: None,
             theme_rev: 0,
             timeline_rev: 0,
+            ids_of: 0,
             row_cache: None,
             verify: Default::default(),
             theme,

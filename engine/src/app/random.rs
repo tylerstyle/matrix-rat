@@ -55,6 +55,7 @@ use super::inventory::{is_bordered_popup, modal_variant, popup_hits_slice, popup
 use super::question::{About, NO_ROOM};
 use super::samples::{self, Asked as AskedOfWorker};
 use super::twice::Question;
+use super::typed::Along;
 use crate::action::Action;
 use crate::devices::{Click as DevicesClick, ExportForm, ImportForm, KeysStage, SessionStage};
 use crate::input::{
@@ -348,6 +349,11 @@ struct Run<'a> {
     /// The last thing done was to scroll: what has the focus may be out of sight now, as
     /// the user wished.
     scrolled: bool,
+    /// The user has scrolled, and nothing that they have done since was for the field or the button
+    /// with the focus: it may be out of sight.
+    away: bool,
+    /// The last event was typed right after the app moved the keys, for the window before.
+    went_nowhere: bool,
     /// An error among words that the user has moved with a key since it came: its beginning may be
     /// out of sight now, until something else is said or it comes anew.
     read_on: Option<String>,
@@ -395,6 +401,8 @@ impl<'a> Run<'a> {
             height,
             asked: None,
             scrolled: false,
+            away: false,
+            went_nowhere: false,
             read_on: None,
             steps: 0,
             over: false,
@@ -524,6 +532,14 @@ impl<'a> Run<'a> {
             22..=24 | 28..=31 => scrolled,
             _ => false,
         };
+        let away = self.away;
+        self.away = match kind % 32 {
+            // (A swipe by no row is none.)
+            19 => away || wheel_lines(b) != 0,
+            20 => true,
+            21..=24 | 28..=31 => away,
+            _ => false,
+        };
         match kind % 32 {
             0..=4 => {
                 if let Some(binding) = DEFAULT.get(pair % DEFAULT.len())
@@ -532,6 +548,7 @@ impl<'a> Run<'a> {
                     self.key(KeyEvent::new(binding.code, binding.mods))?;
                 } else {
                     self.scrolled = scrolled;
+                    self.away = away;
                 }
             }
             5..=8 => {
@@ -566,18 +583,21 @@ impl<'a> Run<'a> {
                     } else {
                         MouseButton::Left
                     };
+                    self.away = away;
                     self.click(column, row, button)?;
                 } else {
                     self.scrolled = scrolled;
+                    self.away = away;
                 }
             }
             18 => {
                 let (column, row) = self.cell(a, b);
+                self.away = away;
                 self.click(column, row, MouseButton::Left)?;
             }
             19 => {
                 let (column, row) = self.cell(a, b);
-                let lines = i16::from(b % 7) - 3;
+                let lines = wheel_lines(b);
                 self.input(InputEvent::Scroll { column, row, lines });
             }
             20 => {
@@ -608,9 +628,16 @@ impl<'a> Run<'a> {
             26 => {
                 let text = TEXTS[usize::from(a) % TEXTS.len()].to_owned();
                 let cursor = text.floor_char_boundary(usize::from(b).min(text.len()));
+                // (The page's field says also what is in it already.)
+                let held = self.app.text_focus();
+                self.away = away && held.is_none_or(|held| held.text() == text);
                 self.input(InputEvent::Edit { text, cursor });
             }
-            27 => self.shell_command(a)?,
+            27 => {
+                let command = shell_command(a);
+                self.away = away && command == ShellCommand::FocusText;
+                self.shell_command(command)?;
+            }
             // (Told apart by a bit that no older case has: those say what they always did.)
             28 | 29 if kind >= 128 && self.commands.is_some() => self.sample(a, b),
             28 | 29 => self.news(a, b),
@@ -635,6 +662,7 @@ impl<'a> Run<'a> {
                 {
                     self.say(format_args!("action {}", spec.name));
                     self.scrolled = false;
+                    self.away = false;
                     self.app.perform(spec.action);
                 }
             }
@@ -644,6 +672,8 @@ impl<'a> Run<'a> {
                 _ => return self.home(),
             },
         }
+        // (What was typed for the screen before goes nowhere, and is for no field here.)
+        self.away |= away && (self.app.has_dropped() || self.went_nowhere);
         self.after()
     }
 
@@ -668,6 +698,7 @@ impl<'a> Run<'a> {
         self.say(format_args!("{event:?}"));
         let said = |app: &App| (errors::of(app), errors::words_at(app));
         let (error, at) = said(&self.app);
+        self.went_nowhere = self.app.along(&event) == Along::Nowhere;
         self.app.on_event(event);
         let (error_now, at_now) = said(&self.app);
         if error_now == error && at.is_some() && at_now.is_some() && at_now != at {
@@ -695,19 +726,7 @@ impl<'a> Run<'a> {
         self.palette_open(palette)
     }
 
-    fn shell_command(&mut self, which: u8) -> Result<(), Broken> {
-        const COMMANDS: [ShellCommand; 9] = [
-            ShellCommand::Palette,
-            ShellCommand::Submit,
-            ShellCommand::FocusText,
-            ShellCommand::Paste,
-            ShellCommand::SendComposer,
-            ShellCommand::Enter,
-            ShellCommand::RecordVoice,
-            ShellCommand::ViewerStep(true),
-            ShellCommand::ViewerStep(false),
-        ];
-        let command = COMMANDS[usize::from(which) % COMMANDS.len()];
+    fn shell_command(&mut self, command: ShellCommand) -> Result<(), Broken> {
         let palette = command == ShellCommand::Palette && self.palette_can_open();
         self.input(InputEvent::Shell(command));
         self.palette_open(palette)
@@ -724,9 +743,16 @@ impl<'a> Run<'a> {
         // the button to press again. And "Log out" on the login form does not stay where it is.)
         let open = self.app.modal.is_some();
         let before = self.app.asks_again();
-        for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
-            self.input(mouse(kind, column, row));
-        }
+        // (The app does nothing with some: with the second one of a double click, with one on the key
+        // bar that has just moved, and with one on a list that has just changed.)
+        let down = mouse(MouseEventKind::Down(button), column, row);
+        let rests = |key| self.app.key_bar_rests() || self.app.is_second_tap(key);
+        let mut refused = matches!(target, Some(HitId::KeyBar(key)) if rests(key))
+            || matches!(&down, InputEvent::Mouse(down) if self.app.is_second_click(down));
+        self.input(down);
+        refused |= self.app.has_refused();
+        self.input(mouse(MouseEventKind::Up(button), column, row));
+        self.away &= refused || button == MouseButton::Right || is_on_nothing(target);
         let now = self.app.asks_again();
         if button == MouseButton::Left
             && open
@@ -944,9 +970,7 @@ impl<'a> Run<'a> {
     /// `Esc` a few times: whether the main view is there then.
     fn escapes(&mut self) -> Result<bool, Broken> {
         self.say(format_args!("home by Esc"));
-        // Keys from here on: what the event before left out of sight comes back.
         self.asked = None;
-        self.scrolled = false;
         for _ in 0..ESCAPES {
             if self.at_home() || stays_open(&self.app) {
                 return Ok(true);
@@ -956,6 +980,9 @@ impl<'a> Run<'a> {
                 KeyCode::Esc,
                 KeyModifiers::NONE,
             )));
+            // What the event before left out of sight comes back with it, if the app takes it.
+            self.scrolled = false;
+            self.away &= self.app.has_dropped();
             self.app.on_tick();
             self.after()?;
             if self.over {
@@ -995,7 +1022,7 @@ impl<'a> Run<'a> {
             if self.app.modal.is_some() || self.app.help_open {
                 self.window_rules(popup_hits_slice(targets, self.width, self.height))?;
             }
-            if !self.scrolled {
+            if !self.away {
                 self.focus_rule(targets)?;
             }
         }
@@ -1158,6 +1185,11 @@ impl<'a> Run<'a> {
         self.broken(Rule::ErrorShown, "the error".to_owned(), at)
     }
 
+    /// The rule for what has the focus: it is in sight, unless the user has scrolled it out of a low
+    /// window and done nothing for it since ([`Run::away`]).
+    ///
+    /// (What the app itself says of that is not asked here: an app that forgets to bring it back
+    /// says so there, too.)
     fn focus_rule(&self, targets: &[(Rect, HitId)]) -> Result<(), Broken> {
         if let Some(focused) = focused_button(&self.app)
             && !targets.iter().any(|(_, id)| *id == focused)
@@ -1174,6 +1206,41 @@ impl<'a> Run<'a> {
         }
         Ok(())
     }
+}
+
+/// How many rows a swipe is for: some up, some down, or none.
+fn wheel_lines(which: u8) -> i16 {
+    i16::from(which % 7) - 3
+}
+
+/// What the page around the app can ask of it.
+fn shell_command(which: u8) -> ShellCommand {
+    const COMMANDS: [ShellCommand; 9] = [
+        ShellCommand::Palette,
+        ShellCommand::Submit,
+        ShellCommand::FocusText,
+        ShellCommand::Paste,
+        ShellCommand::SendComposer,
+        ShellCommand::Enter,
+        ShellCommand::RecordVoice,
+        ShellCommand::ViewerStep(true),
+        ShellCommand::ViewerStep(false),
+    ];
+    COMMANDS[usize::from(which) % COMMANDS.len()]
+}
+
+/// Whether a click there is for nothing that has the focus or gets it: the × of an answer takes that
+/// answer away, and the focus stays where it is. `Ctrl` and `Alt` are for the next key.
+fn is_on_nothing(target: Option<HitId>) -> bool {
+    matches!(
+        target,
+        None | Some(
+            HitId::Overlay
+                | HitId::Backdrop
+                | HitId::PollFormRemove(_)
+                | HitId::KeyBar(BarKey::Ctrl | BarKey::Alt)
+        )
+    )
 }
 
 /// An app with a worker after the run `number`, for the test of what a session leaves

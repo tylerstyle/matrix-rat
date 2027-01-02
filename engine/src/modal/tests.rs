@@ -275,6 +275,10 @@ pub(crate) fn every_popup() -> Vec<Modal> {
             room_id: "!secret-room:example.org".into(),
             thread: None,
             id: "$secret-event:example.org".into(),
+            ids_of: 0,
+            item: Some(crate::model::ItemRef::Event(
+                "$secret-event:example.org".into(),
+            )),
             index: 0,
             state: crate::model::SendState::Sent,
             kind: crate::model::MsgKind::Text,

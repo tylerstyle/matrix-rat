@@ -83,8 +83,27 @@ export class Page {
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
   }
-  size(width, height, mobile = false) {
-    return this.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
+  // Another size for the page, and a wait until it has it (waitSize).
+  async size(width, height, mobile = false, more = {}) {
+    await this.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile, ...more });
+    await this.waitSize(width, height);
+  }
+  // Waits until the app has been told of a new size: its own listener puts that on the body. Until
+  // then the old picture is there, whole and fitting, and a key or a tap meets a page that still
+  // takes itself for as large as before. A page without the app has nothing to be told.
+  async waitSize(width, height, timeout = 5000) {
+    const end = Date.now() + timeout;
+    let has = null;
+    while (Date.now() < end) {
+      has = await this.eval(`(() => {
+        if (!document.getElementById("term")) return null;
+        const body = document.body.getBoundingClientRect();
+        return [Math.round(body.width), Math.round(body.height)];
+      })()`);
+      if (!has || (has[0] === width && has[1] === height)) return;
+      await sleep(20);
+    }
+    info(`[${this.name}] was given ${width}x${height} and has ${has.join("x")}`);
   }
   scheme(value) {
     return this.cmd("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });

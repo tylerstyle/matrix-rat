@@ -76,6 +76,10 @@ pub struct MessageRef {
     pub thread: Option<String>,
     /// The message's stable id. Empty for demo data, which is found by `index`.
     pub id: String,
+    /// The timeline that the id is of (`App::ids_of`).
+    pub ids_of: u64,
+    /// What it is in every timeline.
+    pub item: Option<ItemRef>,
     pub index: usize,
     /// What the menu's entries were chosen for. A message that is sent, fails or
     /// is deleted keeps its id, but its menu is no longer the right one.

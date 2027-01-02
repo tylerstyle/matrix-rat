@@ -13,9 +13,7 @@ export async function setPhoneMetrics(page, width, height) {
   await page.cmd("Emulation.setTouchEmulationEnabled", {
     enabled: true, configuration: "mobile", maxTouchPoints: 2,
   });
-  await page.cmd("Emulation.setDeviceMetricsOverride", {
-    width, height, deviceScaleFactor: 2, mobile: true,
-  });
+  await page.size(width, height, true, { deviceScaleFactor: 2 });
   await sleep(180);
 }
 

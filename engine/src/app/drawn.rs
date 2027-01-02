@@ -51,6 +51,9 @@ impl App {
     /// [`App::messages`] has the new ones. `same_timeline` as in `App::apply_timeline`: the ids of
     /// the messages mean something only within one timeline.
     pub(super) fn places_follow_messages(&mut self, before: &[Message], same_timeline: bool) {
+        if !same_timeline {
+            self.ids_of += 1;
+        }
         // Mostly the list only grew at its end, or all of them moved by as many places. The
         // whole list is looked through only where that does not hold, and once.
         let mut shift = 0;
@@ -96,9 +99,25 @@ impl App {
         self.hits.move_messages(&moved);
     }
 
+    /// Where the message is now that had this id of the timeline's own, and was this item. The id
+    /// stays as the message is sent, and its item gets another name then. In another timeline
+    /// (`ids_of`, [`App::ids_of`]) it is the other way round.
+    pub(super) fn message_now(
+        &self,
+        ids_of: u64,
+        id: &str,
+        item: Option<&ItemRef>,
+    ) -> Option<usize> {
+        let has_id = |message: &Message| message.id == id;
+        let same = ids_of == self.ids_of && !id.is_empty();
+        let found = same.then(|| self.messages().iter().position(has_id));
+        found.flatten().or_else(|| self.position_of(item?))
+    }
+
     /// The conversation on the screen is not the open one any more: no place of the last frame
     /// stands for a message of the one that is.
     pub(super) fn places_leave_messages(&mut self) {
+        self.ids_of += 1;
         let gone: Vec<_> = self
             .hits
             .messages()

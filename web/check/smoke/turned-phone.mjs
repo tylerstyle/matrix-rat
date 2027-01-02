@@ -4,7 +4,7 @@
 
 import { ok, sleep } from "./driver/run.mjs";
 import { demoUrl, fits, Page } from "./driver/page.mjs";
-import { focusComposer } from "./driver/phone.mjs";
+import { focusComposer, pollEval } from "./driver/phone.mjs";
 
 const SCREEN = { screenWidth: 402, screenHeight: 874 };
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.4 Mobile/15E148 Safari/604.1";
@@ -12,7 +12,8 @@ const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebK
 const STAYS = 1000;
 
 // The demo on an iPhone's screen, with the focus in the message box: `size` is what the keyboard
-// and a turn leave of the page.
+// and a turn leave of the page. It does not wait for the page to take it, as an iPhone's may know
+// better.
 async function phone(name, userAgent = "") {
   const page = await Page.open(name, null, 402, 812);
   await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
@@ -71,6 +72,10 @@ export async function enterOnATurnedPhone() {
     const seen = [];
     for (const [width, height] of [[402, 416], [874, 150], [402, 416], [874, 150], [402, 416]]) {
       await size(width, height);
+      // The picture of the size before fits, too: without the first two waits Enter could come before
+      // the page knows of the keyboard, and would send.
+      await page.waitSize(width, height);
+      await pollEval(async () => (await look(page)).open, 5000);
       await page.waitGeometry((x) => x.rows > 0 && fits(x));
       seen.push({ at: `${width}x${height}`, ...(await letterAndEnter(page)) });
     }

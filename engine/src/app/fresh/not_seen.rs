@@ -300,11 +300,16 @@ pub(super) const BY_DEBUG: &[(&str, &[&str])] = &[
             "images.requests",
             "rooms.each.messages",
             "row_cache.memo",
+            "rows_seen.before",
         ],
     ),
     ("their text leaves nothing out", &["hits", "manage.leaving"]),
     (
         "numbers, which each app makes in a way of its own: the rows they are of are in `hits`",
         &["rows_seen.hashes", "rows_seen.rows"],
+    ),
+    (
+        "the texts of the last frames, each told by a number of the same kind",
+        &["rows_seen.texts"],
     ),
 ];

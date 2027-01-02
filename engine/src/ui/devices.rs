@@ -20,6 +20,7 @@ use crate::devices::{
 };
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
+use crate::scroll::controls::Listed;
 use crate::text::{is_blank, sanitize_line, split_at_width, truncate, width, wrap};
 use crate::theme::Role;
 
@@ -964,7 +965,8 @@ fn fewer_buttons(
 /// buttons did, and buttons that have a key of their own: the whole key and " I've saved
 /// it ", the only way out, stay. While the key is being saved, what has the focus stays with
 /// it, the file's name or the buttons, before the other of the two: Enter and Esc work from
-/// either. Only where the key has no room even so, it is cut, and says so.
+/// either. Once the file is being written, its name is there without them. Only where the key has
+/// no room even so, it is cut, and says so.
 ///
 /// So it is no window for [`super::form`], where the words one reads are the first to give way.
 fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) {
@@ -988,6 +990,11 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         .collect();
     let rows = key_rows(shown.key().as_str(), inner_width.saturating_sub(2).max(4));
     let saving = shown.save.is_some();
+    // Nothing can be pressed while the file is being written.
+    let busy = shown
+        .save
+        .as_ref()
+        .is_some_and(|save| save.request.is_some());
     let (labels, clicks, focus): (Vec<&str>, Vec<Click>, Option<usize>) = match &shown.save {
         Some(save) => (
             vec![" Save ", " Cancel "],
@@ -1057,16 +1064,46 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     let fits = |others: usize| inner_height >= rows.len() + others + first_note;
     let (mut buttons, mut placed) = if fits(field_rows + button_count) {
         ((0..labels.len()).collect(), placed)
+    } else if busy {
+        (Vec::new(), Vec::new())
     } else {
         fewer_buttons(&labels, focus, inner_width)
     };
     let rows_of = |placed: &[(u16, u16)]| placed.last().map_or(0, |(row, _)| *row as usize + 1);
-    if saving && !fits(field_rows + rows_of(&placed)) {
-        if focus.is_some() {
-            field_rows = 0;
-        } else {
-            (buttons, placed) = (Vec::new(), Vec::new());
+    if !busy && (buttons.len() < labels.len() || saving && !fits(field_rows + rows_of(&placed))) {
+        // What shows with this button, or with the field, which comes before them (`None`): whether
+        // the field does, and the buttons.
+        let with = |kept: Option<usize>| {
+            let (buttons, placed) = fewer_buttons(&labels, kept, inner_width);
+            if !saving || fits(1 + rows_of(&placed)) {
+                (saving, buttons, placed)
+            } else if kept.is_some() {
+                (false, buttons, placed)
+            } else {
+                (true, Vec::new(), Vec::new())
+            }
+        };
+        // One after the other, as a swipe goes through them: what shows nothing new is no step.
+        let kept = saving.then_some(None).into_iter();
+        let kept = kept.chain((0..labels.len()).map(Some));
+        let mut steps = Vec::new();
+        for step in kept.map(with) {
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
         }
+        let begin = steps.iter().position(|step| *step == with(focus));
+        let begin = begin.unwrap_or_default();
+        let scrolled = app.controls.drawn(&Listed {
+            window: "recovery key",
+            focus: Some(begin),
+            first: begin,
+            rows: 1,
+            total: steps.len(),
+        });
+        let field;
+        (field, buttons, placed) = steps.swap_remove(scrolled.unwrap_or(begin));
+        field_rows = usize::from(field);
     }
     let button_count = rows_of(&placed);
     let mut left = inner_height.saturating_sub(button_count + field_rows);
@@ -1140,10 +1177,6 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         form_field(frame, &mut app.hits, &theme, row(inner, y), file);
         y += 1;
     }
-    let busy = shown
-        .save
-        .as_ref()
-        .is_some_and(|save| save.request.is_some());
     if !busy {
         for (at, (button_row, x)) in buttons.into_iter().zip(placed) {
             let line = row(inner, y + button_row);

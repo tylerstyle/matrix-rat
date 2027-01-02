@@ -5,24 +5,28 @@
 use super::App;
 use crate::matrix::MatrixCmd;
 
+/// What the user is told where a click on a button of a call was not taken: by then that is for
+/// another call.
+pub(super) const CALL_CHANGED: &str = "The call just changed: please try again";
+
 impl App {
     pub(crate) fn can_open_call(&self) -> bool {
-        self.ringing_call.is_some()
-            || self
-                .room()
-                .is_some_and(|room| !room.is_pending() && room.call_participants > 0)
+        self.call_to_open().is_some()
+    }
+
+    /// The room whose call would be opened: the one that rings, or else the one of the open chat.
+    pub(super) fn call_to_open(&self) -> Option<&str> {
+        let here = || {
+            self.room()
+                .filter(|room| !room.is_pending() && room.call_participants > 0)
+        };
+        let ringing = self.ringing_call.as_ref().map(|ring| ring.room_id.as_str());
+        ringing.or_else(|| here().map(|room| room.id.as_str()))
     }
 
     pub(super) fn open_call(&mut self) {
-        let room_id = self
-            .ringing_call
-            .take()
-            .map(|ring| ring.room_id)
-            .or_else(|| {
-                self.room()
-                    .filter(|room| !room.is_pending() && room.call_participants > 0)
-                    .map(|room| room.id.clone())
-            });
+        let room_id = self.call_to_open().map(str::to_owned);
+        self.ringing_call = None;
         match room_id {
             Some(room_id) => {
                 if !self.is_demo() {

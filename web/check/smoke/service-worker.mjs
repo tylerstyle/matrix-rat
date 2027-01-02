@@ -722,7 +722,7 @@ export async function worker() {
       // On a phone: 360 px wide. #bar stays hidden, grid fits from top 0, and the
       // status-line Update available + Reload pill fit inside 360 px and are hittable.
       await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
-      await page.cmd("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: true });
+      await page.size(360, 640, true);
       await sleep(500);
       const phone = await page.waitGeometry(fits);
       const narrow = await statusOffer(page);

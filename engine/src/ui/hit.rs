@@ -373,8 +373,13 @@ impl HitId {
         }
     }
 
+    /// The position of the message this is a part of, if it is one.
+    fn message(mut self) -> Option<usize> {
+        self.message_mut().copied()
+    }
+
     /// The same part of the message at `to`, if this is a part of a message.
-    pub(super) fn on_message(mut self, to: usize) -> Self {
+    pub(crate) fn on_message(mut self, to: usize) -> Self {
         if let Some(at) = self.message_mut() {
             *at = to;
         }
@@ -498,6 +503,40 @@ impl HitMap {
             }
             moved[found].1.is_some()
         });
+    }
+
+    /// The message whose part is on top at this place, by its position, and that part. (The pill with
+    /// the speed of a sound is one: it lies on the row of the message that sounds.)
+    pub(crate) fn message_at(&self, column: u16, row: u16) -> Option<(usize, HitId)> {
+        let position = Position::new(column, row);
+        let here = |(rect, _): &&(Rect, HitId)| rect.contains(position);
+        let mut here = self.entries.iter().rev().filter(here).map(|(_, id)| *id);
+        let top = here.next()?;
+        let of = if top == HitId::AudioSpeed {
+            here.next()?
+        } else {
+            top
+        };
+        Some((of.message()?, top))
+    }
+
+    /// Whether the pill with the speed was drawn on the message at this position.
+    pub(crate) fn has_speed(&self, message: usize) -> bool {
+        let speed = |(rect, id): &(Rect, HitId)| {
+            *id == HitId::AudioSpeed
+                && (self.message_at(rect.x, rect.y)).is_some_and(|(of, _)| of == message)
+        };
+        self.entries.iter().any(speed)
+    }
+
+    /// What the clickable things at this place lie on: a pane, a window or a list, or the dimmed
+    /// ground around a window.
+    pub(crate) fn ground_at(&self, column: u16, row: u16) -> Option<HitId> {
+        let position = Position::new(column, row);
+        let ground = |id| matches!(id, HitId::Pane(_) | HitId::Overlay | HitId::Backdrop);
+        let mut below = self.entries.iter().rev();
+        let found = below.find(|(rect, id)| rect.contains(position) && ground(*id))?;
+        Some(found.1)
     }
 
     /// The pane under the pointer, looking through whatever lies on top of it.

@@ -8,6 +8,11 @@
 //! stands on the last lines of the window, over what is listed there; where that would
 //! cover the row itself, right above the row ([`Drawn::stay`], [`question_rows`]). Room
 //! info, user info and the settings draw their questions by this.
+//!
+//! Of the fields and buttons of a low window those are in sight that the focus or a swipe brought
+//! there: [`controls`].
+
+pub mod controls;
 
 use std::ops::Range;
 

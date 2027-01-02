@@ -26,6 +26,7 @@ import { decode, gifBrowser } from "./smoke/pictures.mjs";
 import { keybar, touch, viewport } from "./smoke/touch.mjs";
 import { field } from "./smoke/text-field.mjs";
 import { desktopTyping, heldKeys, kb } from "./smoke/typing.mjs";
+import { movingChat } from "./smoke/moving-chat.mjs";
 import {
   doctor, framed, noClipboard, noNotifications, notificationsAllowed, refusedCopy, scheme,
 } from "./smoke/browser.mjs";
@@ -200,6 +201,9 @@ if (live("older-messages")) await olderMessages();
 
 // A key that is held down acts once.
 if (live("held-keys")) await heldKeys();
+
+// A finger that stays on a message while another one comes.
+if (live("moving-chat")) await movingChat();
 
 // The whole run: no error on the console, no request that failed without a reason, nothing private in either.
 await wholeRun();

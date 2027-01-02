@@ -19,6 +19,7 @@ use crate::lineedit::EditOutcome;
 use crate::matrix::MatrixCmd;
 use crate::modal::Modal;
 use crate::time::Instant;
+use crate::ui::hit::HitId;
 
 /// Where a key came from, for the one step that tells them apart (`App::on_key_from`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +145,7 @@ impl App {
         self.asking.by_held_key =
             matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
         self.asking.stays = false;
+        let is_for_the_focus = acts && self.is_for_the_focus(&event);
         match event {
             _ if along == typed::Along::NewLine => {
                 self.perform(Action::Newline);
@@ -264,9 +266,18 @@ impl App {
         self.hide_left_replaced();
         self.typing_from = None;
         self.input_done(input, &before);
+        if is_for_the_focus && !self.has_refused() {
+            self.reveal_focus();
+        }
         if acts {
             self.rows_after_input();
         }
+    }
+
+    /// The field or the button with the focus is to be in sight.
+    pub(super) fn reveal_focus(&mut self) {
+        self.dirty |= self.controls.is_away();
+        self.controls.reveal();
     }
 
     /// Whether the user does something with this event, which goes by what they see: only what
@@ -315,6 +326,28 @@ impl App {
                 ShellCommand::FocusText => false,
             },
             InputEvent::Resize(..) | InputEvent::FocusGained | InputEvent::FocusLost => false,
+        }
+    }
+
+    /// Whether what the user does with this event, which they do something with ([`App::acts`]), is
+    /// for the field or the button with the focus, or may give the focus to another one. That one is
+    /// to be in sight then, also where the user has scrolled it out of a low window
+    /// ([`crate::scroll::controls`]). Everything is but what scrolls, and a click on nothing. (Nor is
+    /// the × of an answer: it takes that one away and leaves the focus where it is, and the next × may
+    /// be for the answer below it. And a key of the key bar comes as the key it stands for.)
+    ///
+    /// To be asked before the event is taken, as [`App::acts`].
+    fn is_for_the_focus(&self, event: &InputEvent) -> bool {
+        if let InputEvent::Mouse(mouse) = event {
+            let on_nothing = matches!(
+                self.hits.at(mouse.column, mouse.row),
+                None | Some(
+                    HitId::Overlay | HitId::Backdrop | HitId::PollFormRemove(_) | HitId::KeyBar(_)
+                )
+            );
+            mouse.kind == MouseEventKind::Down(MouseButton::Left) && !on_nothing
+        } else {
+            !matches!(event, InputEvent::Scroll { .. })
         }
     }
 

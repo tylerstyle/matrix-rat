@@ -139,7 +139,8 @@ impl App {
         }
     }
 
-    fn position_of(&self, item: &ItemRef) -> Option<usize> {
+    /// Where the open conversation has this message.
+    pub(super) fn position_of(&self, item: &ItemRef) -> Option<usize> {
         let is_it = |message: &Message| message.item.as_ref() == Some(item);
         self.messages().iter().position(is_it)
     }

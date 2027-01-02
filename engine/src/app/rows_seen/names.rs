@@ -2,11 +2,12 @@
 //! never of its place there. A row and a button about the same entry are two things to click, and
 //! have different numbers: the one can come to where the other was.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::mem::discriminant;
 
 use super::Row;
+use super::texts::{Parts, Texts};
 use crate::action::Action;
 use crate::app::App;
 use crate::app::voice::DraftKey;
@@ -18,7 +19,10 @@ use crate::ui::hit::HitId;
 
 /// Whether this is a part of a message that is known by its place among others of its kind.
 pub(super) fn in_message(hit: HitId) -> bool {
-    matches!(hit, HitId::Reaction(..) | HitId::PollAnswer(..))
+    matches!(
+        hit,
+        HitId::Reaction(..) | HitId::PollAnswer(..) | HitId::Link(..) | HitId::CopyCode(..)
+    )
 }
 
 /// The entries of the lists as they are now.
@@ -27,15 +31,22 @@ pub(super) struct Names<'a> {
     hashes: &'a RandomState,
     /// The rows of the info about a person, which are put together anew at each call.
     person: OnceCell<Vec<UserInfoRow>>,
+    texts: RefCell<Texts>,
 }
 
 impl<'a> Names<'a> {
-    pub(super) fn new(app: &'a App, hashes: &'a RandomState) -> Self {
+    pub(super) fn new(app: &'a App, hashes: &'a RandomState, texts: Texts) -> Self {
         Self {
             app,
             hashes,
             person: OnceCell::new(),
+            texts: RefCell::new(texts.look_again()),
         }
+    }
+
+    /// The texts of the messages that it has taken apart, for the next time.
+    pub(super) fn into_texts(self) -> Texts {
+        self.texts.into_inner()
     }
 
     /// What can be clicked in the frame that was just drawn.
@@ -49,6 +60,7 @@ impl<'a> Names<'a> {
                 known: seen,
             }
         };
+        self.texts.borrow_mut().frame_is_drawn();
         self.app.hits.entries().iter().map(row).collect()
     }
 
@@ -190,6 +202,17 @@ impl<'a> Names<'a> {
                 let poll = app.messages().get(message)?.poll.as_ref()?;
                 self.name("answers", &poll.answers.get(at)?.id)
             }
+            HitId::Link(message, at) => {
+                self.in_text(message, |parts| self.name("links", parts.links.get(at)?))
+            }
+            HitId::CopyCode(message, at) => {
+                self.in_text(message, |parts| self.name("code", parts.code.get(at)?))
+            }
+            // By its room: a call that is opened or declined is that one, also if it rings anew.
+            HitId::Do(Action::OpenCall) => self.name("open call", app.call_to_open()?),
+            HitId::Do(Action::DeclineCall) => {
+                self.name("decline call", &app.ringing_call.as_ref()?.room_id)
+            }
             HitId::Do(Action::Manage(click)) => self.in_room_popups(click),
             HitId::Do(Action::Devices(click)) => self.in_sessions(click),
             // They have a guard of their own.
@@ -200,14 +223,11 @@ impl<'a> Names<'a> {
             | HitId::SavedRow(_)
             | HitId::SavedRemind(_)
             | HitId::SavedRemove(_) => None,
-            // They are followed to where they went. (A link and a block of code are parts of the
-            // text of their message.)
+            // They are followed to where they went.
             HitId::Message(_)
-            | HitId::Link(..)
             | HitId::Image(_)
             | HitId::PlayMedia(_)
             | HitId::NoteButton(..)
-            | HitId::CopyCode(..)
             | HitId::Thread(_)
             | HitId::ReplyQuote(_)
             | HitId::Sender(_)
@@ -271,6 +291,13 @@ impl<'a> Names<'a> {
             | HitId::WorkerRestart
             | HitId::ComposerSend => None,
         }
+    }
+
+    /// The name of a part of the text of the message at this position, as that text is now.
+    fn in_text(&self, at: usize, name: impl FnOnce(&Parts) -> Option<u64>) -> Option<u64> {
+        let message = self.app.messages().get(at)?;
+        let mut texts = self.texts.borrow_mut();
+        name(texts.parts(at, message, self.hashes))
     }
 
     /// A row of the info about a person: something to do with them, or a room shared with them.

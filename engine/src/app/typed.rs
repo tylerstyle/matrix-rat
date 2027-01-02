@@ -387,6 +387,12 @@ impl App {
         true
     }
 
+    /// Whether what was typed last went nowhere ([`App::drops_typed`]).
+    #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
+    pub(super) fn has_dropped(&self) -> bool {
+        self.keys_went.as_ref().is_some_and(|went| went.told)
+    }
+
     /// `input` was done with, `before` was where the keys went until then: where they go now is
     /// where the user put them.
     pub(super) fn note_keys_went(&mut self, input: Input, before: &Place) {
@@ -528,10 +534,12 @@ impl App {
         self.input_done(input, &before);
     }
 
-    /// The text field that a shell has of its own was tapped: the user looked at it.
+    /// The text field that a shell has of its own was tapped: the user looked at it, and wants to see
+    /// what it stands for.
     pub fn field_tapped(&mut self) {
         self.first_room_touched();
         self.done_by_user(Input::Click);
+        self.reveal_focus();
     }
 
     /// Whether a shell with a text field of its own is to write it anew, asked each time it

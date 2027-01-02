@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::{
-    Choice, Form, Kind, Need, News, Part, Switch, broken, draw_form, fit_lines, most_rows, share,
+    Choice, Form, Kind, Need, News, Part, Switch, broken, draw_form, fit_lines, most_rows,
 };
 use crate::app::App;
 use crate::lineedit::LineEdit;
@@ -14,6 +14,11 @@ use crate::ui::field::Field;
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::pills::Pill;
 use crate::ui::text_popup::room_for_text;
+
+/// The rows of the parts while the user has not scrolled.
+fn share(needs: &[Need], room: usize) -> Vec<usize> {
+    super::share(needs, room, None)
+}
 
 const GAP: Need = Need {
     kind: Kind::Gap,
@@ -94,6 +99,28 @@ fn a_blank_row_never_takes_the_place_of_something_to_read() {
     // The row kept for more news goes before that one, and after all others.
     assert_eq!(share(&usual(0, 1), 13), [0, 4, 1, 1, 1, 1, 2, 1, 1, 1]);
     assert_eq!(share(&usual(0, 1), 14), [0, 4, 1, 1, 1, 1, 2, 1, 2, 1]);
+}
+
+/// Once the user has scrolled, what they scrolled to has the rows, and then the news. The one with
+/// the focus has none before them.
+#[test]
+fn the_fields_that_were_scrolled_to_have_the_first_claim() {
+    let needs = [
+        control(1, true),
+        control(1, false),
+        control(1, false),
+        control(1, false),
+        news(2, 2),
+    ];
+    for (rows, by_focus, scrolled) in [
+        (4, [1, 1, 1, 0, 1], [0, 1, 1, 1, 1]),
+        (3, [1, 1, 0, 0, 1], [0, 1, 1, 0, 1]),
+        (2, [1, 0, 0, 0, 1], [0, 1, 0, 0, 1]),
+        (1, [1, 0, 0, 0, 0], [0, 1, 0, 0, 0]),
+    ] {
+        assert_eq!(share(&needs, rows), by_focus);
+        assert_eq!(super::share(&needs, rows, Some(1)), scrolled);
+    }
 }
 
 #[test]

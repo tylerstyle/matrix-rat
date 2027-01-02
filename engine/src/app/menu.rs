@@ -34,6 +34,8 @@ impl App {
             room_id: self.room_id()?,
             thread: self.thread_key().map(str::to_owned),
             id: message.id.clone(),
+            ids_of: self.ids_of,
+            item: message.item.clone(),
             index,
             state: message.state,
             kind: message.kind,
@@ -56,20 +58,24 @@ impl App {
         {
             return None;
         }
-        if wanted.id.is_empty() {
-            // Demo data has no ids, and does not move either.
+        if wanted.id.is_empty() && wanted.item.is_none() {
+            // Demo data has no ids, and nothing comes there: only the user deletes one.
             return (wanted.index < self.messages().len()).then_some(wanted.index);
         }
-        self.messages().iter().position(|m| m.id == wanted.id)
+        self.message_now(wanted.ids_of, &wanted.id, wanted.item.as_ref())
+    }
+
+    /// The addresses of the links in the message at `index`, in their order.
+    pub(super) fn links_of(&self, index: usize) -> Vec<String> {
+        let message = self.messages().get(index);
+        message.map_or_else(Vec::new, |message| {
+            crate::rich::Rich::of(message.html.as_deref(), &message.body).links
+        })
     }
 
     /// The position of `url` among the links of the message at `index`.
-    fn find_link(&self, index: usize, url: &str) -> Option<usize> {
-        let message = self.messages().get(index)?;
-        crate::rich::Rich::of(message.html.as_deref(), &message.body)
-            .links
-            .iter()
-            .position(|link| link == url)
+    pub(super) fn find_link(&self, index: usize, url: &str) -> Option<usize> {
+        self.links_of(index).iter().position(|link| link == url)
     }
 
     fn menu_target_alive(&self, target: &Target) -> bool {

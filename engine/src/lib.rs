@@ -161,7 +161,7 @@ pub mod engine {
     pub use crate::app::{
         App, BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState,
         BrowserQuickReact, CursorHint, EnterHint, FilePlace, LineKind, OsRequest, ReadyNotices,
-        ReloadLoses, SecretKind, SelectedText, TextFocus, TextKind, TextPlace, Touched,
+        ReloadLoses, SecretKind, SelectedText, TextFocus, TextKind, TextPlace, Touch, Touched,
         UpdateBanner,
     };
     pub use crate::emoji::{EmojiCategory, SkinTone};

@@ -260,6 +260,11 @@ impl App {
             text.wheel(amount.delta(2));
             return true;
         }
+        // Of more fields and buttons than have a row, the others. (Words that scroll have no row
+        // then.)
+        if self.modal.is_some() && self.controls.wheel(amount.delta(1)) {
+            return true;
+        }
         if self.wheel_in_list(amount) {
             return true;
         }
@@ -283,10 +288,6 @@ impl App {
                     self.asking.withdraw();
                 }
             }
-            Some(Modal::PollForm(form)) => {
-                let last = form.slots().len().saturating_sub(3);
-                form.scroll = form.scroll.saturating_add_signed(lines).min(last);
-            }
             // As in a menu.
             Some(Modal::PollVote(popup)) => popup.step(amount.delta(1)),
             Some(Modal::Verify(popup)) => popup.scroll_by(lines),
@@ -295,14 +296,18 @@ impl App {
                     form.step(amount.delta(1));
                 }
             }
-            // The people found: its other windows list nothing. A notch is one of them, as there
-            // are ten at most, and as few as two on the screen.
+            // What to make, as in a menu, and the people found: its other windows list nothing. A
+            // notch is one of them, as there are ten at most, and as few as two on the screen.
             Some(Modal::New(popup)) => {
-                if popup.stage != NewStage::Browse {
+                if popup.stage == NewStage::Choose {
+                    let last = NewStage::CHOICES.len() - 1;
+                    let to = popup.choice.saturating_add_signed(amount.delta(1));
+                    popup.choice = to.min(last);
+                } else if popup.stage != NewStage::Browse {
                     popup.scroll_user_search(amount.delta(1));
                 }
             }
-            Some(Modal::Sessions(_)) => {}
+            Some(Modal::PollForm(_) | Modal::Sessions(_)) => {}
             _ => return false,
         }
         true

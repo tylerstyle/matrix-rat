@@ -13,19 +13,24 @@
 //! such moment after it ([`App::acts`]).
 //!
 //! This holds for the rows of every window, for the completions and the waiting files at the
-//! message box, and (without that moment) for the reactions and the answers of a poll at a message.
+//! message box, for the buttons of a call, and (without that moment) for the reactions, the answers of
+//! a poll, the links and the blocks of code at a message.
 //! The lists whose keys act at once have a guard of their own, which holds the keys, too
 //! ([`super::rowguard`]). The messages and the rooms themselves are followed to where they went
 //! ([`super::drawn`]); they can be clicked at once where a window was that has gone.
 
 mod names;
+mod texts;
 
 use std::hash::RandomState;
 
 use names::Names;
 use ratatui::layout::{Position, Rect};
+use texts::Texts;
 
 use super::App;
+use super::calls::CALL_CHANGED;
+use crate::action::Action;
 use crate::rowguard::JUST_CHANGED;
 use crate::time::Instant;
 use crate::ui::hit::HitId;
@@ -52,9 +57,47 @@ impl Row {
         self.seen.is_some() && !names::in_message(self.id)
     }
 
+    fn what(&self) -> Seen {
+        Seen {
+            id: self.id,
+            entry: self.seen,
+        }
+    }
+
     /// Whether this is the same thing to click as `other`, wherever the two stand.
     fn is_same(&self, other: &Self) -> bool {
-        self.seen == other.seen && (self.seen.is_some() || self.id == other.id)
+        self.what() == other.what()
+    }
+}
+
+/// Something to click that was seen at a place: what it is, and for which entry of a list.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    id: HitId,
+    entry: Option<u64>,
+}
+
+/// The same thing to click, wherever in its list that entry stands.
+impl PartialEq for Seen {
+    fn eq(&self, other: &Self) -> bool {
+        self.entry == other.entry && (self.entry.is_some() || self.id == other.id)
+    }
+}
+
+impl Eq for Seen {}
+
+impl Seen {
+    /// Whether it is a button of the call over the messages.
+    pub(super) fn is_of_a_call(&self) -> bool {
+        matches!(self.id, HitId::Do(Action::OpenCall | Action::DeclineCall))
+    }
+
+    /// What the user is told where another entry is behind it by now.
+    pub(super) fn words_for_a_change(&self) -> &'static str {
+        match self.is_of_a_call() {
+            true => CALL_CHANGED,
+            false => JUST_CHANGED,
+        }
     }
 }
 
@@ -115,6 +158,7 @@ pub(super) struct RowsSeen {
     by_others: bool,
     /// The click that is handled now was not taken.
     refused: bool,
+    texts: Texts,
     hashes: RandomState,
 }
 
@@ -202,7 +246,9 @@ impl App {
     fn with_rows<T>(&mut self, what: impl FnOnce(&mut RowsSeen, &Names<'_>) -> T) -> T {
         let mut rows = std::mem::take(&mut self.rows_seen);
         let hashes = rows.hashes.clone();
-        let done = what(&mut rows, &Names::new(self, &hashes));
+        let names = Names::new(self, &hashes, std::mem::take(&mut rows.texts));
+        let done = what(&mut rows, &names);
+        rows.texts = names.into_texts();
         self.rows_seen = rows;
         done
     }
@@ -215,8 +261,10 @@ impl App {
         });
     }
 
-    /// An event of the user's comes: what has changed in the lists until now was not by that.
+    /// An event of the user's comes: what has changed in the lists until now was not by that, nor is it
+    /// the click that was refused before.
     pub(super) fn rows_before_input(&mut self) {
+        self.rows_seen.refused = false;
         self.with_rows(RowsSeen::look_for_changes);
     }
 
@@ -224,35 +272,44 @@ impl App {
     /// themselves.
     pub(super) fn rows_after_input(&mut self) {
         self.with_rows(|seen, names| {
-            if std::mem::take(&mut seen.refused) {
+            if seen.refused {
                 return;
             }
             seen.acted = true;
+            // (What is part of a message has no such moment: nobody asks for it there.)
             for row in &mut seen.rows {
-                row.known = names.of(row.id);
+                if !names::in_message(row.id) {
+                    row.known = names.of(row.id);
+                }
             }
         });
     }
 
-    /// Whether a click at this place is for what the user sees there. Where not, they are told.
-    pub(super) fn click_is_on_what_is_seen(&mut self, column: u16, row: u16) -> bool {
+    /// What the user sees at this place to click on: what the last frame has there.
+    pub(super) fn seen_at(&self, column: u16, row: u16) -> Option<Seen> {
+        let top = Top::at(&self.rows_seen.rows, Position::new(column, row))?;
+        Some(top.row.what())
+    }
+
+    /// Whether what this place stands for now is what the user sees there.
+    pub(super) fn is_what_is_seen(&self, column: u16, row: u16) -> bool {
         let Some(hit) = self.hits.at_rect(column, row) else {
             return true;
         };
-        let meant = self.with_rows(|seen, names| {
-            seen.is_meant(Position::new(column, row), hit, names.of(hit.1))
-        });
-        if !meant {
-            self.dirty = true;
-            self.show_toast(JUST_CHANGED);
-        }
-        meant
+        let seen = &self.rows_seen;
+        let now = Names::new(self, &seen.hashes, Texts::default()).of(hit.1);
+        seen.is_meant(Position::new(column, row), hit, now)
     }
 
     /// The click that is handled now is not taken: it changes nothing, and what others change
     /// meanwhile stays theirs.
     pub(super) fn click_is_refused(&mut self) {
         self.rows_seen.refused = true;
+    }
+
+    /// Whether the event that is handled now, or the last one, was a click that is not taken.
+    pub(super) fn has_refused(&self) -> bool {
+        self.rows_seen.refused
     }
 }
 
@@ -263,8 +320,17 @@ crate::app::fresh::fields!(RowsSeen {
     acted,
     by_others,
     refused,
+    texts,
     hashes
 });
+
+/// How many there are.
+#[cfg(all(test, not(target_family = "wasm")))]
+impl crate::app::fresh::Holds for Texts {
+    fn count(&self) -> usize {
+        self.len()
+    }
+}
 
 #[cfg(test)]
 mod tests;

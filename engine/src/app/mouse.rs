@@ -183,15 +183,13 @@ impl App {
 
     pub(super) fn on_mouse(&mut self, mouse: MouseEvent) {
         let hit_rect = self.hits.at_rect(mouse.column, mouse.row);
-        let Ok(hit) = self.is_meant_for(&mouse, hit_rect.map(|(_, id)| id)) else {
-            return self.click_is_refused();
-        };
+        let meant = self.what_is_meant(&mouse, self.touched.as_ref());
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && hit != Some(HitId::Do(Action::RecordVoice))
+            && meant != Ok(Some(HitId::Do(Action::RecordVoice)))
         {
             self.clear_held_mic();
         }
-        if let Some(HitId::KeyBar(key)) = hit
+        if let Ok(Some(HitId::KeyBar(key))) = meant
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
         {
             if let Some(event) = self.press_bar_key(key) {
@@ -202,17 +200,15 @@ impl App {
         if matches!(mouse.kind, MouseEventKind::Down(_)) {
             self.enter_let_go();
         }
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && !self.click_is_on_what_is_seen(mouse.column, mouse.row)
-        {
-            return self.click_is_refused();
-        }
+        let hit = match meant {
+            Ok(hit) => hit,
+            Err(why) => return self.refuse_click(why),
+        };
         if self.menu_mouse(&mouse, hit) {
             return;
         }
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && self.clicked_unseen(hit)
-        {
-            return self.click_is_refused();
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.focus_clicked_button(hit);
         }
         #[expect(
             clippy::wildcard_enum_match_arm,

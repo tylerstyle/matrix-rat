@@ -9,7 +9,9 @@
 //! as it was, once it is closed. A key that leads elsewhere, of the key bar or the keyboard's own
 //! (`Go`), goes by the same.
 
-use matrix_rat_engine::engine::{App, EnterHint, TextKind};
+use std::cell::RefCell;
+
+use matrix_rat_engine::engine::{App, EnterHint, TextKind, Touch};
 
 use super::FieldTarget;
 use super::element::attrs_for;
@@ -32,6 +34,33 @@ pub enum GestureFocus {
     /// Mouse click or touch tap on `#term`; `tapped_text_hit` is true when the tap
     /// landed directly on a text input, its label, or the composer.
     GridTap { tapped_text_hit: bool },
+}
+
+impl GestureFocus {
+    /// What `of` says of the app. Where that cannot be asked now, the keyboard stays as it is.
+    pub fn asked_of(app: &RefCell<App>, of: impl FnOnce(&App) -> Self) -> Self {
+        app.try_borrow().map_or(Self::Preserve, |app| of(&app))
+    }
+
+    /// What a tap at `cell`, which began as `touch`, does, before the app gets it. One that the app does
+    /// nothing with leaves the keyboard as it is, too: it was for what is not there any more, or for what
+    /// has just changed. And one on a room or a message is none on the field that may be at its place by
+    /// now.
+    pub fn of_tap(app: &App, cell: (u16, u16), touch: Option<&Touch>) -> Self {
+        let (column, row) = cell;
+        let is_followed = touch.is_some_and(|touch| touch.on.is_followed());
+        if !app.is_tap_meant(cell, touch) || !is_followed && app.is_paste_text_hit(column, row) {
+            return Self::Preserve;
+        }
+        Self::GridTap {
+            tapped_text_hit: !is_followed && app.is_text_hit(column, row),
+        }
+    }
+
+    /// What a click at `cell` does, which no finger made.
+    pub fn of_click(app: &App, cell: (u16, u16)) -> Self {
+        Self::of_tap(app, cell, None)
+    }
 }
 
 /// Whether the shell should synchronously call `.focus()` on the active native text field

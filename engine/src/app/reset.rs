@@ -47,6 +47,7 @@ impl App {
             compose_mode,
             modal,
             asking,
+            controls,
             matrix,
             sync,
             sync_trouble,
@@ -209,6 +210,7 @@ impl App {
             doctor_generation: _,
             theme_rev: _,
             timeline_rev: _,
+            ids_of: _,
 
             // Where the user's hands are: the login form, too, must know that somebody was
             // just typing. (`field_place` and `keys_went` may hold the ids of a room and of
@@ -333,6 +335,7 @@ impl App {
         saved.clear();
         *confirm_large = None;
         *asking = Default::default();
+        *controls = Default::default();
         images.clear();
         previews.clear();
         attach.clear();

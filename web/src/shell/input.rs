@@ -8,7 +8,7 @@ use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::typing::{self, Step, Wanted};
 use crate::{bitmaps, dom, field_dom};
-use matrix_rat_engine::engine::{App, InputEvent, KeyEvent, LineKind, TextKind, Touched};
+use matrix_rat_engine::engine::{App, InputEvent, KeyEvent, LineKind, TextKind, Touch};
 use std::rc::Rc;
 
 /// The rows of the grid that the message box takes at the least, its frame with them.
@@ -19,25 +19,15 @@ impl Shell {
         &self.field
     }
 
-    /// What a finger comes down on at grid cell `(col, row)`. `None` while the app cannot say.
-    pub(crate) fn touched_at(&self, col: u16, row: u16) -> Option<Touched> {
+    /// A finger comes down at grid cell `(col, row)`. `None` while the app cannot say on what.
+    pub(crate) fn touched_at(&self, col: u16, row: u16) -> Option<Touch> {
         let app = self.app.try_borrow().ok()?;
         Some(app.touched_at(col, row))
     }
 
-    /// Whether grid cell `(col, row)` sits on a text input or the composer pane.
-    pub(crate) fn is_text_hit(&self, col: u16, row: u16) -> bool {
-        self.app
-            .try_borrow()
-            .is_ok_and(|app| app.is_text_hit(col, row))
-    }
-
-    /// Whether grid cell `(col, row)` sits on a `"Paste text"` button in a password or
-    /// recovery modal.
-    pub(crate) fn is_paste_text_hit(&self, col: u16, row: u16) -> bool {
-        self.app
-            .try_borrow()
-            .is_ok_and(|app| app.is_paste_text_hit(col, row))
+    /// What a click or a tap does with the focus of the page's text field, as `of` says.
+    pub(crate) fn focus_of(&self, of: impl FnOnce(&App) -> GestureFocus) -> GestureFocus {
+        GestureFocus::asked_of(&self.app, of)
     }
 
     /// Whether the text target in focus holds exactly `text` (nothing is copied).
@@ -141,6 +131,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
+        self.cancel_glide();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.field_tapped();
             if app.take_dirty() {

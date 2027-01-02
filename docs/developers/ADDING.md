@@ -85,7 +85,12 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
      none out where it is narrow. If they have shorter words for that, `in_one_row` picks them. What
      became of something is drawn by `draw_last_row`, and where a low window has no row for it by
      `popup_told`, in the title. A question about the selected row must not cover it: `ask`
-     (`ui/row_words.rs`) says where it stands.
+     (`ui/row_words.rs`) says where it stands. Fields and buttons that have no row in a low window have
+     to come into sight by a swipe, and not only as the focus goes to them: `Controls`
+     (`scroll/controls.rs`) is told what there is, and says where to begin. Whatever the user does but
+     scroll brings what has the focus back into sight. So a button takes the focus as it is clicked, in
+     what the click does or in `app/clicked.rs`: else it goes out of sight where it is refused. (One that
+     does not count yet, or waits for an answer, does not: there the click moves nothing.)
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.
@@ -120,7 +125,8 @@ a click on a list that has just changed does nothing to another entry). If it li
 asks for the pair in `is_allowed_parent_child_hit` (`app/inventory/hits.rs`).
 
 **With rows** the tests in `app/rows_seen/tests.rs` ask how news can change the list (`change`), or why it
-cannot change (`HELD_OTHERWISE`).
+cannot change (`HELD_OTHERWISE`). In a list whose keys act at once `clicked_row` (`app/rowguard.rs`) says
+which row a click is for.
 
 **The tests ask:**
 
@@ -144,6 +150,7 @@ know a new one as soon as it is there:
 | `app/lists/tests/every_window.rs` | for a list: `open_place` in `app/lists.rs` (or an arm of its own in `App::move_in_list`), so that its keys and the wheel move it, a line in `TABLE` in `app/lists/tests.rs`, and one in `LISTS` in `ui/rows_in_view.rs` if it is in `open_place`. For a text: `App::modal_text`, so that the wheel scrolls it. |
 | `app/once/tests/every_window.rs` | `shows_a_text` in `app/once.rs`, if letters scroll it: a held `j` goes on. `deletes_a_row` there, if Del takes a row away: a held Del takes one. |
 | `app/worker_restart/open_window.rs` | for what it asks the worker as it opens, at its last row or for what is typed into it, also after an answer: `App::resume_after_restart`, which asks again once another worker is there, and `App::clear_in_flight_for_restart` for what it waits for. The test opens it during a restart too, so ask only where `App::worker_live` says that somebody can answer. For what it does not ask for again its last row has to go on, or it says so itself, and the question and the sentence are named in `SAYS` there. |
+| `app/inventory/swipes.rs` | that a swipe in a low window brings every field and button into sight that `Tab` does: `Controls` in `scroll/controls.rs`, which `draw_form` asks by itself |
 | `app/text_field/tests/every_window.rs` | a case for each of its text fields in `cases` in `app/text_field/tests/cases.rs`, which the tests type, paste and click into |
 
 **With a question** ("Press again"), its kind is an `About` in `app/question.rs`. The compiler asks

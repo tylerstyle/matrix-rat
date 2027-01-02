@@ -102,7 +102,8 @@ comes back the way that everything comes.
    `ui/timeline.rs`. The `HitMap` is made anew with it. News can change a list before that: then
    `app/drawn.rs` moves the places of messages and rooms in the last frame along, so that a click still
    means what the user sees. A finger is there for several frames: its tap and its long press go to the
-   room it came down on (`app/finger.rs`). In every other list a click where something else is by now is refused
+   room or the message it came down on, and to anything else only if that is still what is there
+   (`app/finger.rs`). In every other list a click where something else is by now is refused
    (`app/rows_seen.rs`).
 
 ## Who decides
@@ -139,7 +140,9 @@ write the rule a second time next to your code.
 | Changing a text field, and what follows (a list is filtered, an error goes) | `App::edit_line` in `app/text_field/line.rs`. Keys, pastes, clicks and a phone's keyboard all come through it. |
 | What a paste puts into a field, passwords and recovery keys too | `App::on_paste` in `app/text_field/paste.rs` |
 | Whether a phone's keyboard opens, stays or closes after a tap | `web/src/field/focus.rs`. For the message box it goes by what the app says: `app/text_field/writing.rs`. What gives the box the keys for the user to write uses `App::write_in_box`, anything else `set_focus`. |
+| When a low window goes back to the field or the button with the focus | `App::on_event` in `app/input.rs`, for every window: with whatever the user does but scroll. Where a window begins otherwise is in `scroll/controls.rs`. |
 | Rows that change while the user aims at one | Clicks, in every window: `app/rows_seen.rs`. Keys too, where a key acts at once: `rowguard.rs` |
+| What a click is for, and why it is refused | `App::what_is_meant` in `app/meant.rs`, which asks all of the above. The browser asks it before it hands over a tap, as its keyboard stays with one that is refused. |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.
 

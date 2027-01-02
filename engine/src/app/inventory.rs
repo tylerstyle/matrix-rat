@@ -17,6 +17,7 @@
 //! | `inventory/closing.rs` | `Esc`, a tap on the `Esc` in the footer and a tap beside the window agree |
 //! | `inventory/hits.rs` | what can be tapped lies inside its window, and nothing over anything else |
 //! | `inventory/small_screens.rs` | nothing is empty, cut or missing on a phone |
+//! | `inventory/swipes.rs` | what Tab brings into sight in a low window, a swipe does, too |
 //! | `inventory/told_to_browser.rs` | which keys a window takes for itself, and of which kind its text fields are |
 
 #![cfg_attr(
@@ -37,6 +38,8 @@ mod filled_windows;
 mod hits;
 mod phone_ways;
 mod small_screens;
+#[cfg(test)]
+mod swipes;
 mod told_to_browser;
 mod windows;
 

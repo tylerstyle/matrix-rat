@@ -72,12 +72,7 @@ impl App {
         if !self.select_for_menu(index) {
             return;
         }
-        let url = self.messages().get(index).and_then(|message| {
-            crate::rich::Rich::of(message.html.as_deref(), &message.body)
-                .links
-                .into_iter()
-                .nth(link)
-        });
+        let url = self.links_of(index).into_iter().nth(link);
         let (Some(message), Some(url)) = (self.message_ref(index), url) else {
             return;
         };

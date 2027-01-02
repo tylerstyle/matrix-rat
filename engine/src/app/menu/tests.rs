@@ -273,6 +273,54 @@ fn a_message_deleted_by_someone_meanwhile_closes_its_menu() {
     assert!(app.pending_copy.is_none());
 }
 
+/// The chat is read anew while the menu is open (a jump to another message has arrived), and the
+/// messages have other ids of the timeline's own then: the one this message had is its neighbour's.
+#[test]
+fn a_menu_is_still_its_messages_in_another_timeline() {
+    for still_there in [true, false] {
+        let messages = vec![remote("1", "me", "first"), remote("2", "me", "second")];
+        let (mut app, mut terminal, mut commands) = connected(messages);
+        right_click(&mut app, &mut terminal, "second");
+        app.on_matrix(MatrixEvent::TimelineReset {
+            room_id: ROOM.into(),
+            generation: app.generation,
+        });
+        let mut messages = vec![Message {
+            id: "2".into(),
+            ..remote("1", "me", "first")
+        }];
+        messages.extend(still_there.then(|| Message {
+            id: "3".into(),
+            ..remote("2", "me", "second")
+        }));
+        timeline(&mut app, messages);
+        sent(&mut commands);
+        if !still_there {
+            assert!(app.modal.is_none(), "its message is not there any more");
+            continue;
+        }
+        choose(&mut app, &mut terminal, "Edit");
+        assert_eq!(app.composer.text(), "second");
+    }
+}
+
+/// A message that has no id of the timeline's own is found by its event, and not by its place.
+#[test]
+fn a_menu_stays_with_a_message_that_only_its_event_tells() {
+    let unnamed = |event: &str, body: &str| Message {
+        id: String::new(),
+        ..remote(event, "me", body)
+    };
+    let messages = vec![unnamed("1", "first"), unnamed("2", "second")];
+    let (mut app, mut terminal, _commands) = connected(messages.clone());
+    right_click(&mut app, &mut terminal, "second");
+    let mut more = vec![unnamed("0", "older")];
+    more.extend(messages);
+    timeline(&mut app, more);
+    choose(&mut app, &mut terminal, "Edit");
+    assert_eq!(app.composer.text(), "second");
+}
+
 #[test]
 fn a_room_that_changed_or_left_the_list_closes_its_menu() {
     let (mut app, mut terminal, mut commands) = connected(vec![remote("1", "bob", "hello")]);
