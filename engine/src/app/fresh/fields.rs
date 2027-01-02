@@ -118,6 +118,7 @@ fields!(App {
     quick_reactions_config,
     today,
     date_clock,
+    time_zone,
     phone_enter,
     text_size,
     record_voice,

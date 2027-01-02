@@ -22,6 +22,7 @@
 //! | `undecrypted.rs` | why a message cannot be read, and what would help |
 //! | `shield.rs` | the doubt about who really sent a message |
 //! | `changes.rs` | which changes of ours to a message still wait to be sent, and what is tried again by itself |
+//! | `times.rs` | when something was, in the words of the chat |
 //! | `names.rs` | people of the same name told apart, and names cut to fit |
 //! | `demo.rs` | the rooms of the demo |
 //!
@@ -41,6 +42,7 @@ mod readers;
 mod room;
 mod shield;
 mod thread;
+mod times;
 mod undecrypted;
 
 pub use attachment::{Attachment, AudioMeta, ImageInfo, ImageSource, MediaKind, MediaRef};
@@ -60,4 +62,5 @@ pub use readers::{ReadBy, Reader};
 pub use room::{Room, RoomKind, SpaceUnread};
 pub use shield::Shield;
 pub use thread::{ThreadInfo, ThreadSummary};
+pub(crate) use times::time_and_day;
 pub use undecrypted::UtdWhy;

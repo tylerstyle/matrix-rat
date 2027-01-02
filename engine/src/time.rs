@@ -21,7 +21,7 @@ pub use given::Instant;
 pub use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::tz::{AmbiguousOffset, TimeZone};
-use jiff::{Timestamp, ZonedDateTime, civil};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil};
 
 /// The time zone dates and times are shown in.
 #[derive(Clone, PartialEq, Eq)]
@@ -63,6 +63,15 @@ impl Zone {
         self.at(Timestamp::now())
     }
 
+    /// What tells this zone from another one: see [`Offsets`]. `now` is on this zone's clock.
+    pub fn offsets(&self, now: &ZonedDateTime) -> Offsets {
+        let ago = |days: i64| {
+            let then = now.timestamp() - SignedDuration::from_hours(24 * days);
+            self.at(then).offset().seconds()
+        };
+        Offsets([now.offset().seconds(), ago(91), ago(182), ago(273)])
+    }
+
     /// The moment this zone's clock shows `wall`: of a time it shows twice (the clocks go
     /// back) the first, and `None` for a time it skips (they go forward), on the terminal
     /// and in the browser alike.
@@ -73,6 +82,14 @@ impl Zone {
         }
     }
 }
+
+/// How far a zone's clock is ahead of UTC, in seconds: now, and three, six and nine months ago, as
+/// two zones can agree in winter and not in summer. By this a change of the user's time zone is
+/// noticed: the browser says nothing of it, and its clock does not give the zone's name.
+///
+/// (No `Debug`: it says roughly where the user is.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Offsets([i32; 4]);
 
 /// Hand-written: a zone's name says where the user is.
 impl std::fmt::Debug for Zone {
@@ -128,6 +145,10 @@ mod local {
     /// The system's; Coordinated Universal Time with a clock that was given, so that a run
     /// is the same on every machine.
     fn zone() -> TimeZone {
+        #[cfg(test)]
+        if let Some(zone) = super::given::zone() {
+            return zone;
+        }
         #[cfg(any(test, feature = "fuzzing"))]
         if super::given::wall().is_some() {
             return TimeZone::UTC;
@@ -186,6 +207,48 @@ pub(crate) mod given {
         /// Time passes.
         pub(crate) fn pass(&self, time: Duration) {
             GONE.set(GONE.get().map(|gone| gone.saturating_add(time)));
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// The user's time zone, as a test on this thread has it.
+        static ZONE: std::cell::RefCell<Option<jiff::tz::TimeZone>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn zone() -> Option<jiff::tz::TimeZone> {
+        ZONE.with_borrow(Clone::clone)
+    }
+
+    /// The user's time zone for a test on this thread, until it is dropped. ([`super::Zone::Given`]
+    /// is for what is told its zone; this is for what asks for the user's.)
+    #[cfg(test)]
+    pub(crate) struct GivenZone(());
+
+    #[cfg(test)]
+    impl GivenZone {
+        pub(crate) fn hours_east(hours: i8) -> Self {
+            let zone = Self(());
+            zone.goes(hours);
+            zone
+        }
+
+        /// The user is so many hours east of Greenwich now.
+        pub(crate) fn goes(&self, hours: i8) {
+            self.becomes(jiff::tz::TimeZone::fixed(jiff::tz::Offset::constant(hours)));
+        }
+
+        pub(crate) fn becomes(&self, zone: jiff::tz::TimeZone) {
+            ZONE.set(Some(zone));
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for GivenZone {
+        fn drop(&mut self) {
+            ZONE.set(None);
         }
     }
 
@@ -412,6 +475,19 @@ mod tests {
             zone.at(utc(2026, 3, 29, 1, 0)).datetime(),
             date(2026, 3, 29).at(3, 0, 0, 0)
         );
+    }
+
+    /// Berlin's clock agrees with that of Lagos in winter, and with that of Johannesburg in summer.
+    #[test]
+    fn a_zone_is_told_from_one_that_agrees_with_it_now() {
+        let fixed = |hours| Zone::Given(TimeZone::fixed(Offset::constant(hours)));
+        for (month, other) in [(1, fixed(1)), (4, fixed(2)), (7, fixed(2)), (11, fixed(1))] {
+            let now = utc(2026, month, 2, 12, 0);
+            let (here, there) = (berlin().at(now), other.at(now));
+            assert_eq!(here.offset(), there.offset());
+            assert!(berlin().offsets(&here) != other.offsets(&there), "{month}");
+            assert!(berlin().offsets(&here) == berlin().offsets(&here));
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use super::media::{
     sticker_parts, waveform_bars,
 };
 use super::polls::{Poll, convert_poll};
-use super::{ambiguous, day_label, display_name, local_time, shown_name};
+use super::{ambiguous, display_name, shown_name};
 use crate::model::{DeletedBy, Deletion, MediaKind, Message, MsgKind, Reaction, UtdWhy};
 use crate::text::{sanitize, sanitize_line};
 
@@ -97,21 +97,16 @@ pub(in crate::matrix) fn begun(
     own: bool,
     now: &ZonedDateTime,
 ) -> Message {
-    let when = local_time(at);
-    Message {
-        time: when
-            .as_ref()
-            .map(|t| t.strftime("%H:%M").to_string())
-            .unwrap_or_default(),
-        day: when.as_ref().map(|t| day_label(t, now)).unwrap_or_default(),
-        date: when.map(|t| t.date()),
+    let mut message = Message {
         sent_at: Some(u64::from(at.get())),
         own,
         sender: display_name(profile, sender),
         sender_id: Some(sender.to_string()),
         sender_ambiguous: ambiguous(profile),
         ..Message::default()
-    }
+    };
+    message.tell_times(now);
+    message
 }
 
 /// The reaction `key` as it is counted under a message, from those who chose it; `None` if

@@ -857,7 +857,7 @@ fn oauth(err: &OAuthError) -> Why {
 
 /// What the error `code` of an answer of the account service says. The service chooses it, and some
 /// have a text there: nothing of it is kept.
-fn account_service_said(code: &str) -> Why {
+pub(crate) fn account_service_said(code: &str) -> Why {
     match code {
         // RFC 6749, 4.1.2.1 and 5.2
         "invalid_request"

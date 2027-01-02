@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, ZonedDateTime};
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
@@ -36,6 +37,7 @@ use crate::model::{
     PollAnswer, PollInfo, Reaction, ReadBy, Reader, ThreadSummary,
 };
 use crate::time::Zone;
+use crate::time::given::GivenZone;
 
 /// Messages in the sample room.
 const MESSAGES: usize = 40;
@@ -216,6 +218,14 @@ impl Stage {
         assert_eq!(
             reused_whole, fresh_whole,
             "check {} ({step}): used again is not made afresh",
+            self.checks
+        );
+        // One used again is of today and of the user's time zone too, and says so.
+        let seen_on = Some((self.now.date(), Zone::Local.offsets(&self.now)));
+        assert!(
+            (reused.iter().filter(|message| message.sent_at.is_some()))
+                .all(|message| message.seen_on == seen_on),
+            "check {} ({step}): what the times are written for",
             self.checks
         );
         // The day a message was sent on is the one its time is of, in the user's time
@@ -839,6 +849,21 @@ impl Stage {
         self.check("next day");
         assert_eq!(self.reuse.counts.1, 0, "nothing is used again");
     }
+
+    /// Another time zone: everything is made again, also where the two agree at the moment.
+    fn another_time_zone(&mut self) {
+        let zone = GivenZone::hours_east(1);
+        let winter = jiff::civil::date(2027, 1, 15).at(12, 0, 0, 0);
+        self.now = Zone::Local.at(Zone::Local.earliest(winter).unwrap());
+        self.all_again = true;
+        self.check("somewhere else");
+        assert_eq!(self.reuse.counts.1, 0, "nothing is used again");
+        zone.becomes(TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap());
+        self.now = Zone::Local.at(self.now.timestamp());
+        self.all_again = true;
+        self.check("where it is as late");
+        assert_eq!(self.reuse.counts.1, 0, "nothing is used again");
+    }
 }
 
 /// The blurred preview of a picture is the message's, as it came in the event: also a
@@ -961,6 +986,8 @@ pub(in crate::matrix) fn whole(message: &Message) -> String {
         day,
         date,
         sent_at,
+        // `Stage::check` looks at it: one made afresh has none.
+        seen_on: _,
         encrypted,
         body,
         own,
@@ -1105,8 +1132,9 @@ pub(in crate::matrix) fn whole(message: &Message) -> String {
                  name,
                  id,
                  ambiguous,
+                 at,
                  time,
-             }| format!("{name} {id:?} {ambiguous} {time}"),
+             }| format!("{name} {id:?} {ambiguous} {at:?} {time}"),
         )
         .collect();
     // Written out whole: `Deletion`'s `Debug` leaves out who and why.
@@ -1269,10 +1297,11 @@ async fn a_message_that_can_be_decrypted_now_is_made_again() {
 }
 
 #[tokio::test]
-async fn everything_is_made_again_when_the_ignore_list_or_the_day_changes() {
+async fn everything_is_made_again_when_the_ignore_list_the_day_or_the_time_zone_changes() {
     let mut stage = Stage::new(true).await;
     stage.ignore();
     stage.next_day();
+    stage.another_time_zone();
 }
 
 /// The main proof: one change after the other, of every kind, and after every batch of

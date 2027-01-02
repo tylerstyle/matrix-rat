@@ -588,6 +588,7 @@ fn a_reader_of_a_shared_long_name_keeps_the_id_whole() {
             id: Some("@alexander:example.org".into()),
             ambiguous: true,
             time: "14:05".into(),
+            ..Reader::default()
         }],
         total: 1,
     };

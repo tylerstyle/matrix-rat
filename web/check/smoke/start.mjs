@@ -81,13 +81,14 @@ export async function plain() {
 
   // The account service gives tokens, and the homeserver is asked whose they are (all
   // faked: nothing leaves the page). `whoami` is its answer, `revokes` the status of each
-  // answer to a revocation. What the page asked for, and what its login screen says then.
-  // (Status 0: nobody answers.)
+  // answer to a revocation, `token` what the account service answers in place of tokens. What the
+  // page asked for, and what its login screen says then. (Status 0: nobody answers.)
   noted.secret("token", "smoke-access-1", "smoke-refresh-1");
-  const comesBack = async (state, login, whoami, revokes, said) => {
+  const comesBack = async (state, login, whoami, revokes, said, token = null) => {
     const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
       const origFetch = window.fetch;
       const revokes = ${JSON.stringify(revokes)};
+      const token = ${JSON.stringify(token)};
       window.__back = { tokens: 0, whoami: 0, revoked: [] };
       const answer = (url, status, body) => {
         const resp = new Response(JSON.stringify(body),
@@ -99,6 +100,8 @@ export async function plain() {
         const url = typeof input === 'string' ? input : (input && input.url) || '';
         if (url === 'https://account.example.org/token') {
           window.__back.tokens += 1;
+          if (token?.status === 0) throw new TypeError('faked: no answer');
+          if (token) return answer(url, token.status, token.body);
           return answer(url, 200, { access_token: 'smoke-access-1', refresh_token: 'smoke-refresh-1',
             token_type: 'Bearer', expires_in: 300 });
         }
@@ -147,6 +150,23 @@ export async function plain() {
         timesSaid(came.text, loggedOut) === 1 && timesSaid(came.text, "The login was not kept") === 1,
       JSON.stringify({ there: came.there, ...came.asked, said: timesSaid(came.text, loggedOut) }));
     await page.screenshot(`1-not-confirmed-${status}.png`);
+  }
+  // The account service gives no tokens: it has refused the login only where it says so, on the login
+  // screen and in the console.
+  const [refused, nothing] = ["the token request was refused", "nothing came of the token request"];
+  for (const [what, status, body, said, logged] of [
+    ["has a problem", 503, "faked", "Could not log in: the server has a problem; try again later.", nothing],
+    ["has too much to do", 429, {}, "Could not log in: the server asks to slow down; try again in a moment.", nothing],
+    ["is not reached", 0, "", "The account service could not be reached; try again here.", nothing],
+    ["says no", 400, { error: "invalid_grant" }, "The login was not completed (invalid_grant); try again here.", refused],
+  ]) {
+    const before = consoleLines.length;
+    came = await comesBack(`5tate20.${status}`, {}, { status: 500, body: {} }, [], said, { status, body });
+    const lines = consoleLines.slice(before).filter((line) => line.includes("the token request"));
+    ok(`an account service that ${what} (${status}) is said to have refused the login only if it did`,
+      came.there && came.asked?.tokens === 1 && came.asked?.whoami === 0 && lines.length === 1 && lines[0].includes(logged),
+      JSON.stringify({ there: came.there, ...came.asked, lines }));
+    await page.screenshot(`1-no-tokens-${status}.png`);
   }
   // A login again as another account, the session gone meanwhile (logged out in another
   // tab), and the account service does not end it: whose list of devices has it, and no

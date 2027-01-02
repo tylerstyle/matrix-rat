@@ -10,17 +10,16 @@ use futures::StreamExt;
 use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::events::relation::RelationType;
-use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
+use matrix_sdk::ruma::{EventId, OwnedEventId};
 
 use super::is_event_redacted;
 use crate::locks::lock_or_recover;
 use crate::matrix::answer::caught_within;
 use crate::matrix::safety::IgnoredSet;
 use crate::matrix::{manage, requests, search};
-use crate::model::PinnedMessage;
+use crate::model::{PinnedMessage, time_and_day};
 use crate::rt;
 use crate::text::{sanitize_line, truncate};
-use crate::time::Zone;
 
 /// Upper bound on cached remote-fetched pinned events so repeated opens avoid `/event` requests.
 const PINNED_CACHE_MAX: usize = 128;
@@ -45,9 +44,9 @@ const UNSUPPORTED: &str = "[unsupported pinned item]";
 #[derive(Clone)]
 struct CachedPinned {
     sender_id: Option<String>,
-    /// A date, not words: kept across days, and named on the day it is shown.
-    date: Option<jiff::civil::Date>,
-    time: String,
+    /// When it was sent, in milliseconds since 1970. A moment, not words: it is kept across days
+    /// and time zones, and told when the list is made.
+    sent_at: Option<u64>,
     snippet: String,
     redacted: bool,
     undecryptable: bool,
@@ -186,14 +185,18 @@ pub(in crate::matrix) async fn fetch_pinned(
                 .sender_id
                 .as_deref()
                 .is_some_and(|uid| uid != own_user && ignored.contains(uid));
+            let (time, date) = match cached.sent_at.and_then(time_and_day) {
+                Some((time, date)) => (time, Some(date)),
+                None => (String::new(), None),
+            };
             if is_ignored {
                 PinnedMessage {
                     event_id: eid,
                     sender: "Ignored user".to_owned(),
                     sender_id: None,
                     day: String::new(),
-                    date: cached.date,
-                    time: cached.time,
+                    date,
+                    time,
                     snippet: "Message from an ignored user".to_owned(),
                     redacted: false,
                     undecryptable: false,
@@ -205,8 +208,8 @@ pub(in crate::matrix) async fn fetch_pinned(
                     sender,
                     sender_id: cached.sender_id,
                     day: String::new(),
-                    date: cached.date,
-                    time: cached.time,
+                    date,
+                    time,
                     snippet: cached.snippet,
                     redacted: cached.redacted,
                     undecryptable: cached.undecryptable,
@@ -282,8 +285,7 @@ async fn load_one_pinned(
     let found = rt::timeout(within, load_event(room, room_id, eid, cache)).await;
     let found = found.ok().flatten().unwrap_or_else(|| CachedPinned {
         sender_id: None,
-        date: None,
-        time: String::new(),
+        sent_at: None,
         snippet: UNAVAILABLE.to_owned(),
         redacted: false,
         undecryptable: false,
@@ -333,14 +335,13 @@ async fn load_event(
 }
 
 fn build_cached_pinned(event: &TimelineEvent, relations: &[TimelineEvent]) -> CachedPinned {
-    let (date, time) = event.timestamp.map(date_and_time).unwrap_or_default();
+    let sent_at = event.timestamp.map(|at| u64::from(at.get()));
     let sender_id = event.sender().map(|u| u.as_str().to_owned());
 
     if event.kind.is_utd() {
         return CachedPinned {
             sender_id,
-            date,
-            time,
+            sent_at,
             snippet: "Encrypted message (key unavailable)".to_owned(),
             redacted: false,
             undecryptable: true,
@@ -351,8 +352,7 @@ fn build_cached_pinned(event: &TimelineEvent, relations: &[TimelineEvent]) -> Ca
     if is_event_redacted(event) {
         return CachedPinned {
             sender_id,
-            date,
-            time,
+            sent_at,
             snippet: "[message deleted]".to_owned(),
             redacted: true,
             undecryptable: false,
@@ -376,20 +376,11 @@ fn build_cached_pinned(event: &TimelineEvent, relations: &[TimelineEvent]) -> Ca
 
     CachedPinned {
         sender_id,
-        date,
-        time,
+        sent_at,
         snippet,
         redacted: false,
         undecryptable: false,
         no_text,
-    }
-}
-
-/// The day `ts` fell on and its time of day ("14:05"), in the user's zone.
-fn date_and_time(ts: MilliSecondsSinceUnixEpoch) -> (Option<jiff::civil::Date>, String) {
-    match Zone::Local.at_millis(u64::from(ts.get())) {
-        Some(when) => (Some(when.date()), when.strftime("%H:%M").to_string()),
-        None => (None, String::new()),
     }
 }
 

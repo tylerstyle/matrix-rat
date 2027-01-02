@@ -244,11 +244,12 @@ async fn measure_bytes_per_message() {
             std::mem::size_of_val(&m.sender) + std::mem::size_of_val(&m.sender_id),
         ),
         (
-            "time + day + date + sent_at",
+            "time + day + date + sent_at + seen_on",
             std::mem::size_of_val(&m.time)
                 + std::mem::size_of_val(&m.day)
                 + std::mem::size_of_val(&m.date)
-                + std::mem::size_of_val(&m.sent_at),
+                + std::mem::size_of_val(&m.sent_at)
+                + std::mem::size_of_val(&m.seen_on),
         ),
         (
             "body + html",

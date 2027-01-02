@@ -260,6 +260,7 @@ fn a_single_reader_is_named_with_the_id_and_coloured_by_it() {
             id: Some("@carol:elsewhere.org".into()),
             ambiguous: true,
             time: "12:00".into(),
+            ..Reader::default()
         }],
         total: 1,
     };

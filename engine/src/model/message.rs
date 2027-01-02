@@ -40,6 +40,10 @@ pub struct Message {
     /// When it was sent, in milliseconds since 1970: as the sender's server says, or
     /// for a message of ours on its way, when it was queued. `None` for demo data.
     pub sent_at: Option<u64>,
+    /// The day and the time zone that the worker wrote its times for, those of who read it with them:
+    /// where the app is at another day or zone by the time that it takes the message in, it writes them
+    /// again. `None` for what does not come with a room's timeline.
+    pub seen_on: Option<(jiff::civil::Date, crate::time::Offsets)>,
     /// It came encrypted, whether or not it could be decrypted.
     pub encrypted: bool,
     pub body: String,

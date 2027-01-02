@@ -15,8 +15,8 @@
 //! `App` for it and often a type of its own for its state:
 //!
 //! - **What comes in:** keys and pasted text in `input.rs`, clicks and the wheel in `mouse.rs`, the
-//!   worker's news in `matrix_events.rs`, passing time in `ticks.rs`, everything else from the
-//!   shell in `shell_hooks.rs`.
+//!   worker's news in `matrix_events.rs`, passing time in `ticks.rs`, another time zone in
+//!   `time_zone.rs`, everything else from the shell in `shell_hooks.rs`.
 //! - **What is done:** `perform.rs` carries out every [`Action`](crate::action::Action), whether a
 //!   key, a click, a menu or the palette asked for it.
 //! - **From the start to the end:** `start.rs`, `login.rs`, `qr_login.rs`, `first_room.rs`,
@@ -165,6 +165,7 @@ mod themes;
 mod thread;
 mod thread_list;
 mod ticks;
+mod time_zone;
 mod timeline;
 mod title;
 mod transcode;
@@ -460,6 +461,8 @@ pub struct App {
     pub(crate) today: jiff::civil::Date,
     /// Where today comes from: the system's clock, or a test's.
     pub(crate) date_clock: crate::dates::Clock,
+    /// The user's time zone, as the times of the messages were last written in (`time_zone.rs`).
+    time_zone: crate::time::Offsets,
     /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
     /// message box (the setting "Enter on phones"; the terminal never reads it).
     pub(crate) phone_enter: crate::config::PhoneEnter,

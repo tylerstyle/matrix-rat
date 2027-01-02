@@ -9,8 +9,7 @@ fn a_pinned_event_looked_up_again_has_one_place() {
 
     let entry = || CachedPinned {
         sender_id: None,
-        date: None,
-        time: String::new(),
+        sent_at: None,
         snippet: String::new(),
         redacted: false,
         undecryptable: false,
@@ -81,6 +80,45 @@ async fn the_pinned_list_shows_only_the_edits_that_count() {
             ("$sealed", "as sent"),
         ]
     );
+}
+
+/// What was loaded from the server is kept for the session, and with it when it was sent: as a
+/// moment, so that another time zone is no reason to ask again, nor a wrong time.
+#[tokio::test]
+async fn a_pinned_message_that_is_kept_is_told_in_the_time_zone_of_now() {
+    use crate::matrix::spaces::fake;
+    use crate::time::given::GivenZone;
+    use matrix_sdk::ruma::room_id;
+    use serde_json::json;
+
+    let pinned = json!({ "pinned": ["$old"] });
+    let state = fake::state("m.room.pinned_events", "", pinned);
+    let room = fake::joined(false, vec![state]);
+    let old = json!({
+        "type": "m.room.message", "event_id": "$old", "sender": "@ann:localhost",
+        "room_id": "!room:localhost", "origin_server_ts": 1_797_461_400_000_u64,
+        "content": { "msgtype": "m.text", "body": "long ago" },
+    });
+    let server = fake::Server::answering(
+        json!({ "join": { "!room:localhost": room } }),
+        Box::new(move |request| {
+            (request.path.contains("/event/")).then(|| fake::Reply::Json(old.to_string()))
+        }),
+    )
+    .await;
+    let client = fake::client(&server).await;
+    let room = client.get_room(room_id!("!room:localhost")).unwrap();
+    let (cache, ignored) = Default::default();
+    let within = Duration::from_secs(20);
+    let zone = GivenZone::hours_east(1);
+    for (hours, time, day) in [(1, "23:50", 16), (9, "07:50", 17)] {
+        zone.goes(hours);
+        let (list, _) =
+            crate::matrix::moderation::fetch_pinned(&room, &cache, &ignored, within).await;
+        assert_eq!(list[0].snippet, "long ago");
+        assert_eq!(list[0].time, time);
+        assert_eq!(list[0].date, Some(jiff::civil::date(2026, 12, day)));
+    }
 }
 
 /// The browser gives no request up by itself: one message that the server says nothing of
