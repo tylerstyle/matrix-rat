@@ -114,11 +114,13 @@ export async function touch() {
   // Fast swipe fling launches inertia glide beyond the initial swipe, and a new
   // pointerdown stops it immediately.
   await page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
-  await page.key("End", "End", 35);
-  await page.waitText("Shipping a TUI client", 5000);
-  const fling = async (touchId) => {
+  // From the newest message, and how fast: pixels in a millisecond.
+  const flingOnce = async (touchId) => {
+    await page.key("End", "End", 35);
+    await page.waitText("Shipping a TUI client", 5000);
     const y0 = startY;
     const y1 = startY + g.cellH * 2.2;
+    const began = performance.now();
     await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: swipeX, y: y0, id: touchId }] });
     for (let i = 1; i <= 3; i++) {
       await sleep(4);
@@ -129,17 +131,24 @@ export async function touch() {
     }
     await sleep(4);
     await page.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    return (y1 - y0) / (performance.now() - began);
   };
-  await fling(5);
+  // A busy machine can make it a slow one, which ends with the finger (MIN_GLIDE_VELOCITY in
+  // web/src/pointer/touch.rs, and a bit).
+  const QUICK = 0.3;
+  const fling = async (touchId) => {
+    let speed = 0;
+    for (let tries = 0; speed <= QUICK && tries < 5; tries += 1) speed = await flingOnce(touchId);
+    return Number(speed.toFixed(2));
+  };
+  const speeds = [await fling(5)];
   const rightAfterFling = await page.text();
   await sleep(450);
   const afterGlide = await page.text();
   const glidedFurther = afterGlide !== rightAfterFling;
 
   // Fling again from bottom, then cancel mid-glide with a new pointerdown.
-  await page.key("End", "End", 35);
-  await page.waitText("Shipping a TUI client", 5000);
-  await fling(6);
+  speeds.push(await fling(6));
   await sleep(30);
   await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: swipeX, y: startY, id: 7 }] });
   await sleep(80);
@@ -149,7 +158,7 @@ export async function touch() {
   await page.cmd("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
   ok("touch swipe fling glides beyond initial swipe and a new pointerdown stops the glide",
     glidedFurther && afterStopHold === onStopTouch,
-    `glidedFurther=${glidedFurther}, stoppedCleanly=${afterStopHold === onStopTouch}`);
+    `glidedFurther=${glidedFurther}, stoppedCleanly=${afterStopHold === onStopTouch}, px/ms=${speeds.join(" and ")}`);
 
   // Synthetic two-pointer pinch over #term steps --mr-font-size up and down, and
   // Settings "Text size" row updates --mr-font-size.
