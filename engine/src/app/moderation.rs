@@ -56,7 +56,7 @@ impl App {
         let own = message.own.then_some(user_id).or(self.user_id.as_deref());
         let who = Person::in_room(room, own, user_id, name);
         match person::refusal(PersonStep::Ban, &who, LEAVE) {
-            Some(why) => Err(person::as_notice(self.or_unreached(why))),
+            Some(why) => Err(person::as_notice(why)),
             None => Ok(who),
         }
     }
@@ -83,7 +83,7 @@ impl App {
         if !message.own
             && let Some(why) = Self::not_to_be_deleted(room)
         {
-            return self.show_toast(self.or_unreached(why));
+            return self.show_toast(why);
         }
         let Some(item) = message.item.clone().or_else(|| {
             (!message.id.is_empty() && self.is_demo()).then(|| ItemRef::Event(message.id.clone()))
@@ -205,7 +205,6 @@ impl App {
     }
 
     fn reason_refused(&mut self, why: String) {
-        let why = self.or_unreached(why);
         if let Some(Modal::ReasonConfirm(popup)) = &mut self.modal {
             popup.error = Some(why);
         }
@@ -257,7 +256,7 @@ impl App {
         };
         if !room.power.can_pin {
             let why = room.refusal("You do not have permission to pin messages");
-            self.show_toast(self.or_unreached(why));
+            self.show_toast(why);
             return;
         }
         let Some(message) = self.messages().get(index) else {

@@ -34,9 +34,9 @@ use crate::keybar::{KeyBarMode, ModifierLatch};
 use crate::notify::{DeliveryState, NoticeClick};
 use crate::storage::LocalStore;
 use crate::{
-    audio_dom, avatars_dom, back, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
-    listen, notify_dom, page, pictures_dom, pointer, push_dom, service_worker, video_dom,
-    voice_dom,
+    audio_dom, avatars_dom, back, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom,
+    jumbo_dom, listen, notify_dom, page, pictures_dom, pointer, push_dom, service_worker,
+    video_dom, voice_dom,
 };
 use grid::{DefaultCellColors, GridBackend};
 use matrix_rat_engine::engine::{

@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::app::tests::{connected, drain, redraw};
 use crate::app::{App, WorkerState};
 use crate::input::InputEvent;
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, SyncStatus};
+use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, SyncStatus, SyncTrouble};
 use crate::time::Instant;
 
 /// A note of more than a few words takes longer to read, also in a window where all of it
@@ -197,14 +197,35 @@ fn without_a_connection_that_is_said_instead_of_what_is_not_known_yet() {
     ];
     let (mut app, _, _commands) = connected();
     app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+    let told = |app: &mut App, why: &str| {
+        app.show_toast(why);
+        let (notice, _) = app.toast.take().unwrap();
+        assert_eq!(notice, app.or_unreached(why), "{why}");
+        notice
+    };
     for why in not_yet {
-        assert_eq!(app.or_unreached(why), why);
+        assert_eq!(told(&mut app, why), why);
     }
     app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
     for why in not_yet {
-        assert_eq!(app.or_unreached(why), UNREACHED, "{why}");
+        assert_eq!(told(&mut app, why), UNREACHED, "{why}");
     }
     // What is known is the reason all the same.
     let known = "You do not have permission to pin messages";
-    assert_eq!(app.or_unreached(known), known);
+    assert_eq!(told(&mut app, known), known);
+    // A server that answers the sync with an error is there, and what it did not say is not known.
+    app.on_matrix(MatrixEvent::SyncTrouble(SyncTrouble {
+        why: "HTTP 502".into(),
+        at: "12:00".into(),
+        in_a_row: 3,
+        reload: false,
+        answered: true,
+    }));
+    for why in not_yet {
+        assert_eq!(told(&mut app, why), why);
+    }
+    // Nor does the demo lack a connection: it has none to lose.
+    for why in not_yet {
+        assert_eq!(told(&mut App::demo(), why), why);
+    }
 }

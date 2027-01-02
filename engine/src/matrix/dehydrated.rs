@@ -1197,10 +1197,15 @@ impl Catcher {
                 "Set up recovery first: without it nothing opens the messages again.",
             )),
             Ok(Err(err)) => {
-                Stopped::failed("could not open the account's secrets", &err);
-                Err(CatchOutcome::failed(
-                    "Could not open your account's secrets.",
-                ))
+                let why = Stopped::failed("could not open the account's secrets", &err);
+                Err(if why == Stopped::Unreached {
+                    CatchOutcome::Failed(format!(
+                        "Could not open your account's secrets: {}. Try again later.",
+                        why.reason()
+                    ))
+                } else {
+                    CatchOutcome::failed("Could not open your account's secrets.")
+                })
             }
             Err(_) => Err(CatchOutcome::failed(
                 "Could not open your account's secrets: the server did not answer in time.",

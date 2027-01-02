@@ -143,7 +143,7 @@ write the rule a second time next to your code.
 | What a phone's Back closes, the keyboard or a window | `web/src/back.rs`. The page is asked in `web/src/shell/overlays.rs`, by a `CloseWatcher` or by an entry in the history. |
 | When a low window goes back to the field or the button with the focus | `App::on_event` in `app/input.rs`, for every window: with whatever the user does but scroll. Where a window begins otherwise is in `scroll/controls.rs`. |
 | Rows that change while the user aims at one | Clicks, in every window: `app/rows_seen.rs`. Keys too, where a key acts at once: `rowguard.rs` |
-| Saying that something has not come from the server yet | `not_yet.rs` has the sentences. `App::or_unreached` in `app/status.rs` says instead that the server could not be reached, where the app knows that. |
+| Saying that something has not come from the server yet | `not_yet.rs` has the sentences. `App::or_unreached` in `app/status.rs` says instead that the server could not be reached, where the app knows that: every notice goes by it, and so does a window where it draws why something cannot be done. What is kept stays as it is. |
 | What a click is for, and why it is refused | `App::what_is_meant` in `app/meant.rs`, which asks all of the above. The browser asks it before it hands over a tap, as its keyboard stays with one that is refused. |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.

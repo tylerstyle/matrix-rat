@@ -118,10 +118,12 @@ pub fn catch_label(catching: Option<Catching>) -> &'static str {
 
 /// What the popup says about it: the state as it is on the server, and what to do about
 /// what is wrong with it. Nothing until the server has answered. On the switch's own page
-/// (`own_page`) in fewer words: its title and its buttons say the rest.
+/// (`own_page`) in fewer words: its title and its buttons say the rest. `unreached`: nothing
+/// reaches the server now, which it takes to turn it on.
 pub fn catch_lines(
     security: Option<Security>,
     catching: Option<Catching>,
+    unreached: bool,
     own_page: bool,
 ) -> Vec<(Tone, String)> {
     let (failing, enter) = if own_page {
@@ -149,7 +151,9 @@ pub fn catch_lines(
                 .to_owned(),
         )],
         Catching::Off => {
-            let why = match catch_refusal(security, Some(catching)) {
+            let why = catch_refusal(security, Some(catching))
+                .or(unreached.then_some(CatchRefusal::Unreached));
+            let why = match why {
                 Some(why) => format!(" ({})", why.short()),
                 None => String::new(),
             };

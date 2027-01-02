@@ -613,12 +613,10 @@ impl App {
         let room = self.room().ok_or("No room is open")?;
         let row = match typed.command {
             RoomCommand::Topic if !room.power.can_set_topic => {
-                let why = room.refusal("You are not allowed to change the topic here");
-                return Err(self.or_unreached(why));
+                return Err(room.refusal("You are not allowed to change the topic here"));
             }
             RoomCommand::RoomName if !room.power.can_rename => {
-                let why = room.refusal("You are not allowed to rename this room");
-                return Err(self.or_unreached(why));
+                return Err(room.refusal("You are not allowed to rename this room"));
             }
             RoomCommand::Topic => InfoRow::Topic,
             RoomCommand::RoomName => InfoRow::Name,
@@ -898,7 +896,7 @@ mod tests {
         use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
         use crate::manage::{Confirm, InfoRow, Stage};
         use crate::matrix::{
-            ManageCmd, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
+            ManageCmd, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary, SyncStatus,
         };
         use crate::modal::{Modal, ReasonConfirmKind};
         use crate::model::RoomPower;
@@ -1100,16 +1098,23 @@ mod tests {
                 room_id: ROOM.into(),
                 power: RoomPower::default(),
             });
-            for command in [
-                "/kick bob",
-                "/ban bob",
-                "/unban @dave:example.org",
-                "/topic New topic",
-                "/roomname Rodents",
+            // While nothing reaches the server, that is why.
+            for (sync, why) in [
+                (SyncStatus::Offline, crate::not_yet::UNREACHED),
+                (SyncStatus::Synced, crate::manage::PERMISSIONS_NOT_YET),
             ] {
-                run(&mut app, command);
-                assert_eq!(toast(&app), crate::manage::PERMISSIONS_NOT_YET, "{command}");
-                assert_eq!(app.composer.text(), command);
+                app.on_matrix(MatrixEvent::Sync(sync));
+                for command in [
+                    "/kick bob",
+                    "/ban bob",
+                    "/unban @dave:example.org",
+                    "/topic New topic",
+                    "/roomname Rodents",
+                ] {
+                    run(&mut app, command);
+                    assert_eq!(toast(&app), why, "{command}");
+                    assert_eq!(app.composer.text(), command);
+                }
             }
             assert!(app.modal.is_none());
             assert!(sent(&mut commands).is_empty());

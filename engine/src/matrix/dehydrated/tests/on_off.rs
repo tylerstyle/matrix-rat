@@ -70,17 +70,31 @@ async fn a_server_that_is_gone_is_told_from_one_that_does_not_say() {
         ..Trouble::default()
     });
     assert_eq!(phone.catcher.state().await, Catching::Unknown);
+    let fetched = |budget| Secret::fetch(&phone.client, budget);
+    house.trouble(Trouble {
+        silent_secret: true,
+        ..Trouble::default()
+    });
+    let late = fetched(Duration::from_millis(50)).await.err();
+    assert!(matches!(late, Some(Stopped::TooSlow)), "{late:?}");
+    assert_eq!(Catching::not_known(Stopped::TooSlow), Catching::Unknown);
+
+    // Gone while it is being turned on: each of the questions before anything is written says so.
     drop(house);
     assert_eq!(phone.catcher.state().await, Catching::Unreached);
+    let gone = fetched(Duration::from_secs(30)).await.err();
+    assert!(matches!(gone, Some(Stopped::Unreached)), "{gone:?}");
+    let opened = phone.catcher.secret_store(&recovery_key).await.err();
     let command = CatchCmd::On {
         key: recovery_key,
         may_lose: false,
     };
-    let outcome = phone.catcher.handle(command).await;
-    assert!(
-        matches!(&outcome, CatchOutcome::Failed(why) if why.contains(crate::logsafe::NOT_REACHED)),
-        "{outcome:?}"
-    );
+    for outcome in [opened, Some(phone.catcher.handle(command).await)] {
+        assert!(
+            matches!(&outcome, Some(CatchOutcome::Failed(why)) if why.contains(crate::logsafe::NOT_REACHED)),
+            "{outcome:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

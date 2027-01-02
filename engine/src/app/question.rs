@@ -423,16 +423,15 @@ impl App {
     /// What was chosen or typed cannot be done: the window says why, and that stays to be tried
     /// again.
     pub(super) fn refuse_what_is_open(&mut self, why: impl Into<String>) {
-        let why = self.or_unreached(why);
         self.asking.withdraw();
         let error = match &mut self.modal {
             Some(Modal::RoomInfo(info)) => &mut info.error,
             Some(Modal::UserInfo(popup)) => &mut popup.error,
             Some(Modal::Keywords(popup)) => &mut popup.error,
-            Some(Modal::Login(form)) => return form.set_attempt_error(why),
+            Some(Modal::Login(form)) => return form.set_attempt_error(why.into()),
             _ => return,
         };
-        *error = Some(why);
+        *error = Some(why.into());
     }
 
     /// A question stands alone: what was open at the row to be chosen or typed closes.

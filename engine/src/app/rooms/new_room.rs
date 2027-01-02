@@ -377,10 +377,7 @@ impl App {
                 }
             }
             Err(error) => {
-                let error = self.or_unreached(error);
-                if let Some(Modal::New(popup)) = &mut self.modal {
-                    popup.error = Some(error);
-                }
+                popup.error = Some(error);
                 // The answer may have been lost with a session that ended.
                 if past_unknown {
                     self.ask_past_messages();
@@ -964,9 +961,8 @@ impl App {
                     None
                 };
                 if let Some(why) = not_now {
-                    let why = self.or_unreached(why);
                     if let Some(Modal::New(popup)) = &mut self.modal {
-                        popup.error = Some(why);
+                        popup.error = Some(why.to_owned());
                     }
                     return;
                 }

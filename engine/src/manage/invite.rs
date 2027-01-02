@@ -7,7 +7,6 @@
 use super::address::parse_user;
 use super::new_room::{NewPopup, Stage};
 use crate::matrix::Doubt;
-use crate::not_yet::UNREACHED;
 use crate::time::Instant;
 use crate::verify::GUARD;
 
@@ -290,9 +289,8 @@ impl NewPopup {
             return;
         }
         self.past = Some(past);
-        // "Still checking" is over, and so is what stood there instead while nobody could be asked.
-        let waited = [Some(PAST_NOT_YET), Some(UNREACHED)].contains(&self.error.as_deref());
-        if self.busy.is_none() && waited {
+        // "Still checking" is over.
+        if self.busy.is_none() && self.error.as_deref() == Some(PAST_NOT_YET) {
             self.error = None;
         }
         self.focus = self.focus.min(self.slots() - 1);

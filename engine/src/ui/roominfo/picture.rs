@@ -78,7 +78,7 @@ pub(super) fn draw(
         Part::Buttons(slot_pills(focus, busy, &buttons)),
     ];
     parts.extend([Part::Gap, Part::Gap, Part::Gap, Part::Gap]);
-    parts.push(Part::News(subview_news(info, error, notice, said)));
+    parts.push(Part::News(subview_news(app, info, error, notice, said)));
     let form = Form {
         width: WIDTH,
         title: "Room picture",

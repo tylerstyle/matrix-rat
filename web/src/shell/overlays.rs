@@ -202,6 +202,8 @@ impl Shell {
                 // (`Esc` ends by itself what still scrolls.)
                 self.cancel_glide();
                 dom::leave_text_control();
+                // (Nobody else looks again after the search for an emoji lost the focus.)
+                self.recheck_viewport_after_blur();
                 // What is open stays, so the next Back is for the page, too.
                 self.sync_overlay_history();
             }

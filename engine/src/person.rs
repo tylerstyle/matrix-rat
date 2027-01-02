@@ -6,6 +6,7 @@
 use crate::manage::{BanPrompt, Confirm, OnTop, PERMISSIONS_NOT_YET, RoleChooser};
 use crate::matrix::{ManageCmd, MatrixCmd, MemberRole, RoomKnockRequest, RoomMember};
 use crate::model::Room;
+use crate::not_yet::UNREACHED;
 use crate::text::sanitize_line;
 
 /// Something to do to somebody.
@@ -230,10 +231,12 @@ pub fn refusal(step: PersonStep, who: &Person, leave: &str) -> Option<String> {
     }
 }
 
-/// A [`refusal`] as a notice: without the full stop, but where it is two sentences.
+/// A [`refusal`] as a notice: without the full stop, but where it is two sentences. (Those are
+/// known: a full stop within may also be one of somebody's name.)
 pub fn as_notice(refusal: String) -> String {
+    let two = [PERMISSIONS_NOT_YET, UNREACHED].contains(&refusal.as_str());
     match refusal.strip_suffix('.') {
-        Some(alone) if refusal != PERMISSIONS_NOT_YET => alone.to_owned(),
+        Some(alone) if !two => alone.to_owned(),
         _ => refusal,
     }
 }
@@ -495,6 +498,10 @@ mod tests {
         assert_eq!(told(&who), "You are not allowed to ban Bob Jr. here");
         who.levels_known = false;
         assert_eq!(told(&who), PERMISSIONS_NOT_YET);
+        // Two sentences keep theirs, but not one in which a name has one.
+        assert_eq!(as_notice(UNREACHED.to_owned()), UNREACHED);
+        (who.name, who.levels_known) = ("Dr. Bob".into(), true);
+        assert_eq!(told(&who), "You are not allowed to ban Dr. Bob here");
     }
 
     #[test]

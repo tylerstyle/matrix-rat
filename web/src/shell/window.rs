@@ -123,10 +123,10 @@ impl Shell {
         });
     }
 
-    /// After `#field-text`, `#field-line`, or `#field-secret` lost the focus: the keyboard goes away, and
-    /// the pin is checked again once it has settled ([`viewport::SETTLE_AFTER_BLUR_MS`])
-    /// rather than at the next beat only. Each timer holds the shell weakly, runs once and
-    /// does nothing after the shell stopped.
+    /// After `#field-text`, `#field-line`, or `#field-secret` lost the focus, or any control to the
+    /// phone's Back: the keyboard goes away, and the pin is checked again once it has settled
+    /// ([`viewport::SETTLE_AFTER_BLUR_MS`]) rather than at the next beat only. Each timer holds the
+    /// shell weakly, runs once and does nothing after the shell stopped.
     pub(crate) fn recheck_viewport_after_blur(self: &Rc<Self>) {
         if self.stopped() || self.viewport_watch.is_none() {
             return;

@@ -544,6 +544,54 @@ fn without_a_connection_that_is_why_it_cannot_be_turned_on() {
     assert_eq!(app.palette_context().catch_refused, why);
 }
 
+/// What the server said last is no answer once nothing reaches it: it takes the server to turn it
+/// on, and the window asks anew as it opens.
+#[test]
+fn without_a_connection_an_earlier_answer_of_the_server_does_not_count() {
+    const WHY: &str = "the server could not be reached";
+    for before in [Catching::Off, FINE] {
+        let (mut app, _commands) = phone();
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_matrix(state(&app, before));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.palette_context().catch_refused, None, "{before:?}");
+
+        // From the palette, with the window closed again.
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        assert_eq!(app.palette_context().catch_refused, Some(WHY), "{before:?}");
+        app.perform(Action::Devices(Click::Catch));
+        assert!(on_status(&app), "{before:?}");
+        assert_eq!(toast(&app), crate::not_yet::UNREACHED, "{before:?}");
+        app.on_event(key(KeyCode::Esc));
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        assert_eq!(app.palette_context().catch_refused, None, "{before:?}");
+
+        // The connection goes while the window is open.
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_matrix(state(&app, before));
+        assert_eq!(app.catch_refusal_from_afar(), None, "{before:?}");
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        app.toast = None;
+        app.on_event(key(KeyCode::Char('c')));
+        if before == Catching::Off {
+            assert!(
+                app.catch_refusal_from_afar().is_some(),
+                "the button is grey"
+            );
+            assert!(on_status(&app));
+            assert_eq!(toast(&app), crate::not_yet::UNREACHED);
+            let mut wide = Terminal::new(TestBackend::new(100, 40)).unwrap();
+            let said = words(&mut app, &mut wide, STATUS);
+            assert!(said.contains(&format!("changes that ({WHY}).")), "{said}");
+        } else {
+            // Where it is on its page says how it stands.
+            assert!(matches!(form(&mut app).step, CatchStep::On(FINE)));
+            assert!(app.toast.is_none());
+        }
+    }
+}
+
 #[test]
 fn a_server_that_has_not_answered_is_asked_again_from_the_palette() {
     let (mut app, _commands) = phone();
@@ -730,7 +778,8 @@ fn what_other_pages_say_of_it_fits_a_phone() {
             on(true, true, false, false),
         ] {
             let (mut app, _, _commands) = popup(state);
-            let lines = crate::catching::catch_lines(app.verify.security, Some(state), false);
+            let lines =
+                crate::catching::catch_lines(app.verify.security, Some(state), false, false);
             assert!(!lines.is_empty(), "{state:?}");
             for (_, line) in lines {
                 whole(&mut app, "Key backup and recovery", &line);

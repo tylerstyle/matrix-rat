@@ -40,7 +40,7 @@ impl App {
     pub(in crate::app) fn setting_view_error(&mut self, message: impl Into<String>) {
         // (A question about an address.)
         self.asking.withdraw();
-        let message = self.or_unreached(message);
+        let message = message.into();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
