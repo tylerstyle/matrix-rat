@@ -1,8 +1,11 @@
 //! What was swiped quickly goes on by itself and becomes slower until it stops ([`ScrollGlide`]), or
-//! until the user does the next thing: a finger comes down, a key, or text that comes without one. Each
-//! of those ends it as it comes in (`Shell::cancel_glide`), before the app hears of it: what that brings
-//! into sight would go with the glide again.
+//! until the user does the next thing ([`ends_glide`]): what that brings into sight would go with the
+//! glide again. `Shell::run_gesture`, where all of it comes through, ends it before the app hears of
+//! that. What the page sees and does not hand on as it comes ends it in its listener: a finger or a
+//! button that comes down, a key that is the browser's, the wheel, a dropped file.
 //! How quick the finger was as it left the screen is worked out in `touch.rs`.
+
+use matrix_rat_engine::engine::{InputEvent, MouseEventKind, ShellCommand};
 
 use super::{FLOAT_EPS, MAX_SCROLL_STEPS};
 
@@ -14,6 +17,23 @@ pub const GLIDE_TAU_MS: f64 = 400.0;
 pub const GLIDE_STOP_VELOCITY: f64 = 0.05;
 /// Maximum per-tick frame delta (`ms`) integrated by [`ScrollGlide::step`].
 const GLIDE_MAX_DT_MS: f64 = 64.0;
+
+/// Whether the user does something with this that ends what still scrolls by itself. Much of it comes
+/// without a key or a finger on the page: a word that is dictated, swiped or picked, a paste from the
+/// browser's menu, the way back of a phone (which is Esc here).
+pub fn ends_glide(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Key(_) | InputEvent::Paste(_) | InputEvent::Edit { .. } => true,
+        InputEvent::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+        // (The page gives its own field the focus also by itself.)
+        InputEvent::Shell(command) => *command != ShellCommand::FocusText,
+        // (What a finger scrolls comes before the glide, and the glide itself is this.)
+        InputEvent::Scroll { .. }
+        | InputEvent::Resize(..)
+        | InputEvent::FocusGained
+        | InputEvent::FocusLost => false,
+    }
+}
 
 /// Pure exponential-decay inertia state machine for touch swipe scrolling.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -100,7 +120,51 @@ impl ScrollGlide {
 
 #[cfg(test)]
 mod tests {
+    use matrix_rat_engine::engine::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent};
+
     use super::*;
+
+    #[test]
+    fn what_the_user_does_next_ends_what_scrolls_by_itself() {
+        let mouse = |kind| {
+            InputEvent::Mouse(MouseEvent {
+                kind,
+                column: 4,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let scroll = InputEvent::Scroll {
+            column: 4,
+            row: 2,
+            lines: 1,
+        };
+        let edit = InputEvent::Edit {
+            text: "Rats".to_owned(),
+            cursor: 4,
+        };
+        let back = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        for event in [
+            InputEvent::Key(back),
+            edit,
+            InputEvent::Paste("Rats".to_owned()),
+            InputEvent::Shell(ShellCommand::Enter),
+            InputEvent::Shell(ShellCommand::Submit),
+            mouse(MouseEventKind::Down(MouseButton::Left)),
+        ] {
+            assert!(ends_glide(&event));
+        }
+        for event in [
+            scroll,
+            InputEvent::Shell(ShellCommand::FocusText),
+            mouse(MouseEventKind::Moved),
+            mouse(MouseEventKind::Up(MouseButton::Left)),
+            InputEvent::Resize(40, 20),
+            InputEvent::FocusGained,
+        ] {
+            assert!(!ends_glide(&event));
+        }
+    }
 
     #[test]
     fn scroll_glide_integrates_decays_stops_and_cancels() {

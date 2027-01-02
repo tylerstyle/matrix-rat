@@ -131,6 +131,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
+        self.cancel_glide();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.field_tapped();
             if app.take_dirty() {

@@ -532,6 +532,7 @@ pub(crate) fn drop_files(shell: &Rc<Shell>, event: &DragEvent) {
     if shell.stopped() {
         return;
     }
+    shell.cancel_glide();
     event.prevent_default();
     let Some(data) = event.data_transfer() else {
         return;

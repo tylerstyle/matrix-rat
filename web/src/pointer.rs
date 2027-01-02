@@ -23,7 +23,7 @@ mod wheel;
 
 use matrix_rat_engine::engine::{KeyModifiers, MouseButton};
 
-pub use glide::{GLIDE_STOP_VELOCITY, GLIDE_TAU_MS, MAX_GLIDE_VELOCITY, ScrollGlide};
+pub use glide::{GLIDE_STOP_VELOCITY, GLIDE_TAU_MS, MAX_GLIDE_VELOCITY, ScrollGlide, ends_glide};
 pub use pinch::{MIN_PINCH_SPAN_PX, PINCH_STEP_RATIO, PinchStart, PinchZoom};
 pub use touch::{
     GLIDE_VELOCITY_GAIN, KEYBAR_LONG_PRESS_MS, LONG_PRESS_MS, MIN_GLIDE_VELOCITY, TouchEffect,

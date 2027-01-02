@@ -550,6 +550,9 @@ impl Shell {
         if self.stopped() {
             return;
         }
+        if matches!(&work, Work::Input(event) if pointer::ends_glide(event)) {
+            self.cancel_glide();
+        }
         self.queue.borrow_mut().push_back((work, gesture));
         if self.busy.replace(true) {
             return;
