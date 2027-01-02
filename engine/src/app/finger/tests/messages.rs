@@ -549,6 +549,16 @@ fn more(of: &str, id: &str) -> Message {
     }
 }
 
+/// A name for it, the chat, what comes into it, what stood at a place and what does then, and what a tap
+/// on that would do.
+type Moved = (
+    &'static str,
+    Vec<Message>,
+    Message,
+    (HitId, HitId),
+    &'static str,
+);
+
 /// `news` has just come into a chat with these messages and has moved `is` to where `was` stood until
 /// then: the chat, and that place.
 fn just_moved(
@@ -586,7 +596,7 @@ fn a_tap_gives_no_vote_to_what_has_just_come_to_its_place() {
         all.collect()
     };
     let answer = HitId::PollAnswer;
-    let cases: [(&str, Vec<Message>, Message, (HitId, HitId), &str); 5] = [
+    let cases: [Moved; 5] = [
         (
             "the answer of another poll",
             polls(&["1", "2"]),
