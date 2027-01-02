@@ -30,8 +30,16 @@ pub struct TouchedMessage {
     /// Where it stood. This tells the messages of the demo apart, which have no ids, and where nothing
     /// comes: they move only as the user deletes one.
     index: usize,
-    /// `None`: what was seen there was no part of the message any more.
+    /// `None`: what was seen there was no part of the message any more, or another one's stood there
+    /// until a moment ago.
     part: Option<Part>,
+}
+
+impl TouchedMessage {
+    /// Whether nobody can say which part of a message the finger was for.
+    pub(super) fn is_unsure(&self) -> bool {
+        self.part.is_none()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

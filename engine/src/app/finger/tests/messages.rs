@@ -4,12 +4,14 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use ratatui::layout::Rect;
 
 use super::*;
+use crate::app::rows_seen::{CHAT_CHANGED, JUST_MOVED};
 use crate::images::ImageStore;
 use crate::images::testing::{kitty, remote_image};
 use crate::model::{
     Attachment, ItemRef, MediaKind, MsgKind, PollAnswer, PollInfo, Reaction, SendState,
     ThreadSummary,
 };
+use crate::time::given::GivenClock;
 use crate::ui::hit::Button;
 
 /// A click at this place.
@@ -282,6 +284,7 @@ fn of_a_touch(
     news: bool,
     knows: bool,
 ) -> Came {
+    let clock = GivenClock::start();
     let mut messages = vec![said("before1", "one"), said("before2", "two")];
     messages.extend(["1", "2"].map(kind));
     let mut seat = Seat::in_chat(messages.clone());
@@ -295,6 +298,8 @@ fn of_a_touch(
     }
     if !knows {
         finger.touched = None;
+        // (What has only just come there is not clicked in every case.)
+        clock.pass(JUST_MOVED);
     }
     seat.app.timeline.selected = None;
     seat.came();
@@ -531,6 +536,125 @@ fn a_part_of_a_message_is_known_by_what_it_is() {
     }
 }
 
+/// Three messages of a kind came one after the other, the last one just now. The place of this part of
+/// the second one, which is where the first one's stood.
+fn just_moved(kind: Kind, part: fn(usize) -> HitId) -> (Seat, (u16, u16)) {
+    let mut messages = vec![said("before1", "one"), said("before2", "two")];
+    messages.extend(["1", "2"].map(kind));
+    let mut seat = Seat::in_chat(messages.clone());
+    let at = seat.down(part(seat.position("1"))).at;
+    messages.push(kind("3"));
+    seat.messages(messages);
+    seat.draw();
+    assert_eq!(seat.app.hits.at(at.0, at.1), Some(part(seat.position("2"))));
+    seat.came();
+    (seat, at)
+}
+
+/// The chat moves as the hand is on its way, and another answer or another message's reaction comes to
+/// where it goes. Nobody sees that in time: it is not taken, whether a finger or a mouse does it, and the
+/// user is told. A moment later it is. A link says nothing in the user's name and opens at once.
+#[test]
+fn a_tap_gives_no_vote_to_what_has_just_come_to_its_place() {
+    let clock = GivenClock::start();
+    let reacted: Kind = |id| Message {
+        reactions: vec![reaction("👍")],
+        ..said(id, "words")
+    };
+    let cases: [(Kind, fn(usize) -> HitId, &str); 2] = [
+        (
+            |id| poll(id, &["yes", "no"]),
+            |at| HitId::PollAnswer(at, 1),
+            "voted in $ev2 for [\"no-2\"]",
+        ),
+        (
+            reacted,
+            |at| HitId::Reaction(at, 0),
+            "reacted to $ev2 with 👍",
+        ),
+    ];
+    for (kind, part, done) in cases {
+        for by_finger in [true, false] {
+            let touch = |seat: &Seat, at| {
+                let mut finger = seat.down_at(at);
+                finger.touched = finger.touched.filter(|_| by_finger);
+                finger
+            };
+            let (mut seat, at) = just_moved(kind, part);
+            let finger = touch(&seat, at);
+            assert!(!seat.app.is_tap_meant(at, finger.touched.as_ref()));
+            seat.tap(&finger);
+            assert_eq!(seat.came(), Vec::<String>::new(), "instead of: {done}");
+            assert_eq!(seat.toast(), Some(CHAT_CHANGED));
+
+            clock.pass(JUST_MOVED);
+            let finger = touch(&seat, at);
+            assert!(seat.app.is_tap_meant(at, finger.touched.as_ref()));
+            seat.tap(&finger);
+            assert_eq!(seat.came().last().map(String::as_str), Some(done));
+        }
+    }
+
+    let (mut seat, at) = just_moved(
+        |id| said(id, &format!("https://example.org/{id}")),
+        |at| HitId::Link(at, 0),
+    );
+    seat.tap(&seat.down_at(at));
+    assert_eq!(seat.came(), ["selected 2", "went to https://example.org/2"]);
+}
+
+/// The answers of one poll stand one line below the other, so a message that comes brings a neighbour
+/// to where the finger goes. A long press there is for the message, which is the same one.
+#[test]
+fn a_tap_gives_no_vote_to_the_neighbour_of_the_answer_that_was_there() {
+    let _clock = GivenClock::start();
+    let answers = ["a", "b", "c", "d", "e", "f"];
+    let mut messages = vec![said("before1", "one"), poll("1", &answers)];
+    let mut seat = Seat::in_chat(messages.clone());
+    let at = seat.down(HitId::PollAnswer(1, 0)).at;
+    messages.push(said("2", "words"));
+    seat.messages(messages);
+    seat.draw();
+    let Some(HitId::PollAnswer(1, now)) = seat.app.hits.at(at.0, at.1) else {
+        panic!("no answer is there");
+    };
+    assert_ne!(now, 0);
+    seat.came();
+    seat.tap(&seat.down_at(at));
+    assert_eq!(seat.came(), Vec::<String>::new());
+    assert_eq!(seat.toast(), Some(CHAT_CHANGED));
+}
+
+/// Who has moved the chat themselves knows what comes there, and is not made to wait.
+#[test]
+fn a_tap_gives_a_vote_at_once_where_the_user_has_scrolled() {
+    let _clock = GivenClock::start();
+    let ids: Vec<String> = (1..=20).map(|id| id.to_string()).collect();
+    let messages = ids.iter().map(|id| poll(id, &["a", "b", "c", "d"]));
+    let mut seat = Seat::in_chat(messages.collect());
+    let all = seat.app.hits.entries().to_vec();
+    let answers = all
+        .iter()
+        .filter(|(_, hit)| matches!(hit, HitId::PollAnswer(..)));
+    let places: Vec<_> = answers.map(|(at, hit)| ((at.x, at.y), *hit)).collect();
+    seat.app.on_event(InputEvent::Scroll {
+        column: 5,
+        row: 10,
+        lines: -1,
+    });
+    seat.draw();
+    let other = places.into_iter().find_map(|((column, row), was)| {
+        let now = seat.app.hits.at(column, row)?;
+        let is_another = now != was && matches!(now, HitId::PollAnswer(..));
+        is_another.then_some((column, row))
+    });
+    let at = other.expect("an answer stands where another one was");
+    seat.came();
+    seat.tap(&seat.down_at(at));
+    let came = seat.came();
+    assert!(came.iter().any(|it| it.starts_with("voted")), "{came:?}");
+}
+
 /// A reaction came while nothing was drawn yet, or the message was changed and has another link or
 /// another block of code first: the finger came down on what was seen there, which is not what has its
 /// number by now. Nor does a click without a finger go there.
@@ -581,7 +705,7 @@ fn a_part_of_a_message_that_has_moved_unseen_gives_its_touch_to_no_other_one() {
         let touched = None;
         seat.tap(&Finger { at, touched });
         assert_eq!(seat.came(), Came::new(), "{part:?}");
-        assert_eq!(seat.toast(), Some(JUST_CHANGED), "{part:?}");
+        assert_eq!(seat.toast(), Some(CHAT_CHANGED), "{part:?}");
     }
 }
 

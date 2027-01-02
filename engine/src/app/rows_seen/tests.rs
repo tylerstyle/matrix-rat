@@ -364,7 +364,7 @@ fn click(app: &mut App, (column, row): Cell) {
 /// Whether the last click was not taken, and the user told why.
 fn refused(app: &App) -> bool {
     let said = app.toast.as_ref().map(|(said, _)| said.as_str());
-    said.is_some_and(|said| said == JUST_CHANGED || said == CALL_CHANGED)
+    said.is_some_and(|said| [JUST_CHANGED, CHAT_CHANGED, CALL_CHANGED].contains(&said))
 }
 
 /// What a click can change, as far as it is not in a list.
@@ -519,7 +519,8 @@ fn for_a_moment_after_the_change_was_drawn_a_click_does_nothing_there_either() {
             if seen.iter().all(Option::is_none) || !change(&mut seat.app, rows[0].1) {
                 continue;
             }
-            let part_of_a_message = names::in_message(rows[0].1);
+            // What is part of a message is for what is there, unless it says something at once.
+            let is_taken = names::in_message(rows[0].1) && !names::is_said_at_once(rows[0].1);
             seat.look();
             let case = format!("`{kind}` in the window `{}`", screen.name);
             // Only where a row of this list is drawn again, and another one.
@@ -534,11 +535,11 @@ fn for_a_moment_after_the_change_was_drawn_a_click_does_nothing_there_either() {
             };
             clicked.insert(kind.clone());
             let before = state(app);
-            if app.is_tap_meant(cell, None) != part_of_a_message {
+            if app.is_tap_meant(cell, None) != is_taken {
                 wrong.push(format!("{case}: a tap is not said to be what it is"));
             }
             click(app, cell);
-            if part_of_a_message {
+            if is_taken {
                 if refused(app) {
                     wrong.push(format!("{case}: the click was not taken"));
                 }
