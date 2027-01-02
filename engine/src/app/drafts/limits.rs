@@ -115,13 +115,10 @@ pub fn keep_left_out_drafts(path: &Path, user_id: &str) -> Vec<String> {
 }
 
 impl App {
-    /// Tells `user_id` of drafts that are not back: `pending-drafts.json` was damaged, or far too
+    /// Tells the user of drafts that are not back: `pending-drafts.json` was damaged, or far too
     /// long, and was set aside; or it had no room for those in the files `left_out`
     /// ([`keep_left_out_drafts`]).
-    pub fn tell_of_drafts_not_back(&mut self, user_id: &str, damaged: bool, left_out: &[String]) {
-        if !self.is_account(user_id) {
-            return;
-        }
+    pub fn tell_of_drafts_not_back(&mut self, damaged: bool, left_out: &[String]) {
         if damaged {
             self.tell_until_read(DAMAGED_TOLD);
         }

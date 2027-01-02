@@ -276,7 +276,7 @@ fn a_draft_is_stored_at_once_where_it_has_to_be_whatever_the_store_has_still_to_
         ("the page goes", &|app| {
             app.user_id = Some("@me:x".to_owned());
             app.set_platform(Platform::Browser);
-            app.take_in_what_a_page_left();
+            app.take_in_what_was_read();
             assert!(app.drafts_of_a_page_that_goes().is_some());
         }),
         ("files go with a caption", &App::save_draft_before_files),

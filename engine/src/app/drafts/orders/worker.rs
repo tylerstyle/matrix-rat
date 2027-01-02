@@ -1,6 +1,8 @@
 //! The worker, as far as drafts go: it does what the app told it, late or never, and the app hears of
 //! that in its own time.
 
+use std::collections::HashSet;
+
 use super::{Fate, World, saved, words_of};
 use crate::app::drafts::{App, Scope};
 use crate::format::Outgoing;
@@ -151,9 +153,10 @@ impl World {
                 if !std::mem::replace(&mut first.below, true) {
                     before.truncate(without_written(&before, &text).len());
                 }
-                let text = below_stored(&before, &text);
-                first.text = Some(before);
-                text
+                let joined = below_stored(&before, &text);
+                first.text = Some(before.clone());
+                self.goes_on_below(&before, &text);
+                joined
             } else {
                 *first = First {
                     told: true,
@@ -162,6 +165,7 @@ impl World {
                 };
                 text
             };
+            let first = self.firsts.entry(scope.clone()).or_default();
             if first.asked
                 && !first.told
                 && let Some(text) = &first.text
@@ -199,17 +203,52 @@ impl World {
         }
     }
 
+    /// `written` goes below `stored`, which nobody has told the app, or not since something came back
+    /// there. If it goes on from a draft that the user had seen before, and the store still ends with
+    /// that, the draft is there twice: the same words may have been written twice, so nobody takes
+    /// one of the two out.
+    pub(super) fn goes_on_below(&mut self, stored: &str, written: &str) {
+        let stored: Vec<&str> = stored.split("\n\n").collect();
+        let written: Vec<&str> = written.split("\n\n").collect();
+        // (All of it is what `below_stored` sees.)
+        let common = (1..written.len()).rev();
+        let mut common = common.filter(|n| stored.ends_with(&written[..*n]));
+        let Some(twice) = common.next() else {
+            return;
+        };
+        let twice = written[..twice].iter().flat_map(|text| words_of(text));
+        let twice: Vec<String> = twice.map(str::to_owned).collect();
+        self.may_return.extend(twice.iter().cloned());
+        self.may_double.extend(twice);
+    }
+
     /// The app hears `event`.
     fn hear(&mut self, event: MatrixEvent) {
         let mut sent = Vec::new();
         match &event {
             // (From here on the store is not the only one that has it.)
             MatrixEvent::Draft {
-                room_id, thread, ..
+                room_id,
+                thread,
+                text,
             } => {
-                self.confirmed.remove(&(room_id.clone(), thread.clone()));
+                let scope = (room_id.clone(), thread.clone());
+                self.confirmed.remove(&scope);
+                if !self.app.drafts.told.contains(&scope) {
+                    for own in self.texts_of(&scope) {
+                        self.goes_on_below(text, &own);
+                    }
+                    // What is above the words that the user has written again may be a command by
+                    // itself, and no draft any more.
+                    let written = self.app.drafts.stored.get(&scope);
+                    let unseen = without_written(text, written.map_or("", String::as_str));
+                    if crate::upload::command_argument(unseen).is_some() {
+                        let words: HashSet<&str> = words_of(unseen).collect();
+                        self.only_open(|word| words.contains(word));
+                    }
+                }
             }
-            MatrixEvent::LoggedIn { .. } => self.session = true,
+            MatrixEvent::LoggedIn { .. } => return self.logs_in(event),
             MatrixEvent::TextQueued(send) => {
                 sent = self.out.remove(send).unwrap_or_default();
                 for word in &sent {
@@ -253,6 +292,7 @@ impl World {
     }
 
     pub(super) fn hear_next(&mut self) -> bool {
+        self.the_file_comes_first();
         let Some(event) = self.events.pop_front() else {
             return false;
         };
@@ -293,9 +333,6 @@ impl World {
         self.late_ones_come();
         if self.change.is_none() {
             self.change = self.app.take_pending_drafts_left();
-        }
-        if self.reading.is_none() && self.read.is_none() {
-            self.reading = self.app.take_pending_drafts_load_user();
         }
     }
 }

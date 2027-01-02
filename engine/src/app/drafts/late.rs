@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{App, PendingDraft, Scope};
+use super::{App, PendingDraft, PendingDraftsLoad, Scope};
 use crate::action::{Action, Pane};
 use crate::format::Outgoing;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -30,16 +30,16 @@ use crate::matrix::{
 use crate::model::{ItemRef, Message};
 
 pub(super) const ME: &str = "@alice:x";
-const OLD: &str = "the old draft";
+pub(super) const OLD: &str = "the old draft";
 
 /// The worker's store, as far as drafts go.
 #[derive(Default)]
-struct Store {
-    held: HashMap<Scope, String>,
+pub(super) struct Store {
+    pub(super) held: HashMap<Scope, String>,
     /// What it held for a conversation before anything was written there in this session.
-    first: HashMap<Scope, String>,
+    pub(super) first: HashMap<Scope, String>,
     /// It takes nothing (a full disk).
-    full: bool,
+    pub(super) full: bool,
 }
 
 impl Store {
@@ -64,16 +64,16 @@ impl Store {
 }
 
 /// The app and its worker.
-struct Run {
-    app: App,
-    commands: UnboundedReceiver<MatrixCmd>,
-    store: Store,
+pub(super) struct Run {
+    pub(super) app: App,
+    pub(super) commands: UnboundedReceiver<MatrixCmd>,
+    pub(super) store: Store,
     /// The messages sent so far.
     sent: Vec<String>,
     /// The captions of the files sent so far.
     captions: Vec<String>,
     /// The conversation it is about.
-    scope: Scope,
+    pub(super) scope: Scope,
 }
 
 pub(in crate::app) fn listed(id: &str) -> crate::matrix::RoomSummary {
@@ -101,14 +101,10 @@ pub(in crate::app) fn listed(id: &str) -> crate::matrix::RoomSummary {
 impl Run {
     /// Room `!a:x` is open, or a thread in it, for which the store holds `OLD`; nobody was
     /// told yet.
-    fn new(thread: bool) -> Self {
+    pub(super) fn new(thread: bool) -> Self {
         let thread = thread.then(|| "$e0".to_owned());
         let scope = ("!a:x".to_owned(), thread);
-        let store = Store {
-            held: [(scope.clone(), OLD.to_owned())].into(),
-            ..Store::default()
-        };
-        Self::on(store, scope)
+        Self::on(Self::old_one(&scope), scope)
     }
 
     /// A start with `store`.
@@ -118,8 +114,37 @@ impl Run {
         run
     }
 
+    /// A start with `store` that finds `file`, each text and whether it goes below the stored one,
+    /// in the drafts file for the conversation `scope`.
+    pub(super) fn with_file(store: Store, scope: Scope, file: &[(&str, bool)]) -> Self {
+        let mut run = Self::not_logged_in(store, scope);
+        run.finds_file(file);
+        run.log_in();
+        run
+    }
+
+    /// The drafts file is read, for a login that the app hears of next.
+    pub(super) fn finds_file(&mut self, file: &[(&str, bool)]) {
+        let draft = |(text, below_stored): &(&str, bool)| PendingDraft {
+            room_id: self.scope.0.clone(),
+            thread: self.scope.1.clone(),
+            text: (*text).to_owned(),
+            below_stored: *below_stored,
+        };
+        let loaded = PendingDraftsLoad::Ready(file.iter().map(draft).collect());
+        self.app.drafts_file_was_read(ME, Some(loaded));
+    }
+
+    /// The store of one who has [`OLD`] for the conversation `scope`.
+    pub(super) fn old_one(scope: &Scope) -> Store {
+        Store {
+            held: [(scope.clone(), OLD.to_owned())].into(),
+            ..Store::default()
+        }
+    }
+
     /// The same, before the worker has said who is logged in.
-    fn not_logged_in(store: Store, scope: Scope) -> Self {
+    pub(super) fn not_logged_in(store: Store, scope: Scope) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let app = App::new_in_scheme(
             &crate::config::Config::default(),
@@ -140,7 +165,7 @@ impl Run {
         run
     }
 
-    fn log_in(&mut self) {
+    pub(super) fn log_in(&mut self) {
         self.app.on_matrix(MatrixEvent::LoggedIn {
             user_id: ME.to_owned(),
         });
@@ -164,7 +189,7 @@ impl Run {
 
     /// The worker does what it was asked for: drafts are stored, messages sent. Returns who
     /// was mentioned.
-    fn work(&mut self) -> Vec<String> {
+    pub(super) fn work(&mut self) -> Vec<String> {
         let mut mentioned = Vec::new();
         while let Ok(command) = self.commands.try_recv() {
             let (thread, command) = match command {
@@ -226,7 +251,7 @@ impl Run {
     }
 
     /// The worker's answer, with what it does after it.
-    fn answer(&mut self) {
+    pub(super) fn answer(&mut self) {
         let text = self.store.first(&self.scope);
         self.app.on_matrix(MatrixEvent::Draft {
             room_id: self.scope.0.clone(),
@@ -237,13 +262,13 @@ impl Run {
     }
 
     /// The user does nothing for a moment.
-    fn pause(&mut self) {
+    pub(super) fn pause(&mut self) {
         self.app.after_a_pause();
         self.app.save_idle_draft(Duration::ZERO);
         self.work();
     }
 
-    fn key(&mut self, code: KeyCode) {
+    pub(super) fn key(&mut self, code: KeyCode) {
         self.app
             .on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
     }
@@ -256,14 +281,14 @@ impl Run {
         )));
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(super) fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             self.key(KeyCode::Char(c));
         }
     }
 
     /// The browser's text field has `text` now, with the caret at its end.
-    fn field(&mut self, text: &str) {
+    pub(super) fn field(&mut self, text: &str) {
         self.app.on_event(InputEvent::Edit {
             text: text.to_owned(),
             cursor: text.len(),
@@ -277,39 +302,31 @@ impl Run {
         }
     }
 
-    fn composer(&self) -> &str {
+    pub(super) fn composer(&self) -> &str {
         self.app.composer.text()
     }
 
-    /// The drafts file is read, in which an earlier run left `text` for the conversation.
-    fn read_file(&mut self, text: &str, below_stored: bool) {
-        let draft = PendingDraft {
-            room_id: self.scope.0.clone(),
-            thread: self.scope.1.clone(),
-            text: text.to_owned(),
-            below_stored,
-        };
-        let merged = self.app.restore_and_flush_pending_drafts(ME, vec![draft]);
-        assert!(merged);
-    }
-
     /// Whether the drafts file is to be removed now.
-    fn file_goes(&mut self) -> bool {
+    pub(super) fn file_goes(&mut self) -> bool {
         let left = self.app.take_pending_drafts_left();
         left.is_some_and(|left| left.drafts.is_empty())
     }
 
     /// What a quit now writes into the drafts file for the conversation.
-    fn quit_file(&mut self) -> Option<PendingDraft> {
+    pub(super) fn quit_file(&mut self) -> Option<PendingDraft> {
         let file = self.app.take_unsaved_drafts_for_quit()?;
         file.drafts
             .into_iter()
             .find(|draft| (&draft.room_id, &draft.thread) == (&self.scope.0, &self.scope.1))
     }
 
-    /// The app is closed without a worker, before it has read the drafts file, which has
-    /// `texts` for the conversation. What it has after that.
-    fn quit_before_the_file_is_read(&mut self, file: &[(&str, bool)]) -> Vec<(String, bool)> {
+    /// The app is closed before it has read the drafts file, which has `file` for the
+    /// conversation: each text, and whether it goes below the stored one. What it has after
+    /// that, if the worker does nothing any more.
+    pub(super) fn quit_before_the_file_is_read(
+        &mut self,
+        file: &[(&str, bool)],
+    ) -> Vec<(String, bool)> {
         let draft = |(text, below_stored): &(&str, bool)| PendingDraft {
             room_id: self.scope.0.clone(),
             thread: self.scope.1.clone(),
@@ -318,7 +335,8 @@ impl Run {
         };
         let mut file: Vec<PendingDraft> = file.iter().map(draft).collect();
         if let Some(owner) = self.app.pending_drafts_to_read_before_quit() {
-            self.app.keep_unmerged_pending_drafts(&owner, file.clone());
+            let loaded = PendingDraftsLoad::Ready(file.clone());
+            self.app.drafts_file_was_read_at_quit(&owner, Some(loaded));
         }
         if let Some(written) = self.app.take_unsaved_drafts_for_quit() {
             file = written.drafts;
@@ -360,12 +378,12 @@ impl Run {
         self.app.toast.as_ref().map(|(text, _)| text.as_str())
     }
 
-    fn held(&self) -> &str {
+    pub(super) fn held(&self) -> &str {
         self.store.held(&self.scope)
     }
 
     /// Quits, and starts again: the draft of the conversation as it is shown then.
-    fn after_a_restart(mut self) -> String {
+    pub(super) fn after_a_restart(mut self) -> String {
         // The answers to what was sent are waited for (`wait_for_text_answers`).
         self.work();
         self.app.shut_down_worker();
@@ -380,13 +398,13 @@ impl Run {
         next.composer().to_owned()
     }
 
-    fn crash(&mut self) {
+    pub(super) fn crash(&mut self) {
         self.app.on_worker_crashed(true);
         self.store.first.clear();
     }
 
     /// The worker is there again, with the session of before.
-    fn worker_is_back(&mut self) {
+    pub(super) fn worker_is_back(&mut self) {
         let (handle, commands) = MatrixHandle::for_test();
         self.app.attach_worker(handle);
         self.commands = commands;
@@ -396,8 +414,16 @@ impl Run {
         self.work();
     }
 
+    /// The worker has gone and is back. The drafts file could not be read as the app started, and
+    /// it can now.
+    fn worker_is_back_with_file(&mut self, file: &[(&str, bool)]) {
+        self.crash();
+        self.finds_file(file);
+        self.worker_is_back();
+    }
+
     /// The session has to be confirmed with the password, and is.
-    fn must_log_in_again(&mut self) {
+    pub(super) fn must_log_in_again(&mut self) {
         self.app.on_matrix(MatrixEvent::NeedReauth {
             target: ReauthTarget {
                 homeserver: "https://example.org".into(),

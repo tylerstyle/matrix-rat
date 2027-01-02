@@ -1,12 +1,12 @@
-//! `pending-drafts.json`: it is read and written while everything else goes on, and a quit writes into it
-//! what no worker has.
+//! `pending-drafts.json`: it is read before the app hears of a login, and changed while everything else
+//! goes on, and a quit writes into it what no worker has.
 
 use std::collections::HashSet;
 
 use super::{Fate, World, new_app, saved, words_of};
 use crate::app::drafts::late::ME;
 use crate::app::drafts::{PendingDraft, PendingDraftsFile, PendingDraftsLoad, Scope};
-use crate::matrix::{MatrixEvent, below_stored};
+use crate::matrix::{MatrixEvent, below_stored, holds};
 
 impl World {
     fn write_file(&mut self, file: PendingDraftsFile) {
@@ -27,25 +27,40 @@ impl World {
         }
     }
 
-    pub(super) fn read_file(&mut self) {
-        if let Some(user) = self.reading.take() {
-            let load = self.load(&user);
-            self.read = Some((user, load));
+    /// The worker's next news is a login, and the app is to have the file before it hears of that:
+    /// it is read as soon as nothing changes it any more (`PendingDraftsIo::start_requested`).
+    pub(super) fn the_file_comes_first(&mut self) {
+        let next = self.events.front();
+        let user = next.and_then(|next| self.app.drafts_file_before(next));
+        if let Some(user) = user.map(str::to_owned) {
+            self.change_file();
+            self.change = self.app.take_pending_drafts_left();
+            self.change_file();
+            self.file_is_read_for(&user);
         }
     }
 
-    /// What was read arrives (`apply_loaded_pending_drafts`).
-    pub(super) fn file_is_read(&mut self) {
-        match self.read.take() {
-            Some((user, PendingDraftsLoad::Ready(drafts))) => {
-                self.file_comes(&drafts);
-                self.app.clear_pending_drafts_file_locked();
-                self.app.restore_and_flush_pending_drafts(&user, drafts);
-                self.drain();
-                self.file_is_beside_what_came_back();
-            }
-            Some((user, _)) => self.app.no_pending_drafts_file(&user),
-            None => {}
+    pub(super) fn file_is_read_for(&mut self, user: &str) {
+        let loaded = self.in_time(2).then(|| self.load(user));
+        self.app.drafts_file_was_read(user, loaded);
+    }
+
+    /// Whether the folder answers in time: but for one of `n` times, if it is a slow one.
+    fn in_time(&mut self, n: usize) -> bool {
+        !self.slow.as_mut().is_some_and(|dice| dice.one_in(n))
+    }
+
+    /// The app hears of a login, and puts the drafts of the file where they belong.
+    pub(super) fn logs_in(&mut self, event: MatrixEvent) {
+        self.session = true;
+        let read = self.app.offline_drafts.unmerged_file.clone();
+        if let Some((_, drafts)) = &read {
+            self.file_comes(drafts);
+        }
+        self.told(event);
+        self.drain();
+        if read.is_some() {
+            self.file_is_beside_what_came_back();
         }
     }
 
@@ -76,57 +91,50 @@ impl World {
         texts
     }
 
-    /// The text of the drafts file comes to what this run has. Where the user has changed
-    /// nothing it takes the place of the stored one, and every word is there once. Else both
-    /// stay: what is in both may be there twice, and what the user has sent or deleted of the
-    /// file's since is back. So does a stored draft that was to be replaced.
+    /// The text of the drafts file takes the place of the stored one, and every word is there
+    /// once. But where that was not seen both stay, and the app does not know that the store may
+    /// have some of it already: that is there twice, and what the user has sent or deleted of it
+    /// since is back. (What a store has for certain is in no file.) So it is also if the file could
+    /// not be read before the store has told its draft. But then a text of it that was told is
+    /// nowhere twice, and not back.
+    ///
+    /// A late file's text takes the place of nothing that this run wrote, and with that stays what
+    /// it was written below. What was told and not touched may stay or go.
     fn file_comes(&mut self, drafts: &[PendingDraft]) {
         for draft in drafts {
             let scope = (draft.room_id.clone(), draft.thread.clone());
-            // (Then it is what became of it that stays.)
-            let kept = &self.app.offline_drafts;
-            if kept.was_stored_before(ME, &scope, &draft.text) {
+            let told = self.app.offline_drafts.told_meanwhile(ME, &scope).cloned();
+            let mut here = self.store.get(&scope).cloned().unwrap_or_default();
+            // (A command, too: nothing but what an earlier run has replaced is not.)
+            let ours = [self.texts_of(&scope).join(" "), here.clone()].join(" ");
+            let replaced = |word: &str| matches!(self.words.get(word), Some((_, Fate::Replaced)));
+            let ours = ours.split_whitespace().any(|word| !replaced(word));
+            if told.is_some() || ours && self.app.offline_drafts.is_file_late_for(ME) {
+                for word in words_of(told.as_ref().unwrap_or(&here)) {
+                    let fate = &mut self.words.get_mut(word).expect("a word").1;
+                    if *fate == Fate::Replaced {
+                        *fate = Fate::Open;
+                    }
+                }
+            }
+            let is_late = told.is_some();
+            if let Some(told) = told {
+                if holds(&told, &draft.text) {
+                    continue;
+                }
+                here = format!("{here} {} {told}", self.texts_of(&scope).join(" "));
+            } else if !draft.below_stored {
                 continue;
             }
-            if !draft.below_stored {
-                self.older_ones_go(&scope);
-            }
-            let stored = self.store.get(&scope).cloned();
-            if draft.below_stored && !self.app.drafts.told.contains(&scope) {
-                // (Nor does the app know then that the store has it already. What a store has
-                // for certain is in no file.)
-                let confirmed = self.confirmed.get(&scope).map(|(text, _)| text.as_str());
-                let confirmed: HashSet<&str> = words_of(confirmed.unwrap_or_default()).collect();
-                let twice = words_of(stored.as_deref().unwrap_or_default());
-                let twice = twice.filter(|word| words_of(&draft.text).any(|it| it == *word));
-                let twice = twice.filter(|word| !confirmed.contains(word));
-                let twice: Vec<String> = twice.map(str::to_owned).collect();
-                self.may_return.extend(twice.iter().cloned());
-                self.may_double.extend(twice);
-            }
-            let aside = self.app.drafts.aside.contains_key(&scope);
-            let stashed = !self.app.attach.stashed(&scope).is_empty();
-            let editing = self.editing() && self.app.attach_scope().as_ref() == Some(&scope);
-            if !(self.changed.contains_key(&scope) || aside || stashed || editing) {
-                continue;
-            }
-            let mut there = self.texts_of(&scope);
-            there.extend(stored);
-            let there: HashSet<&str> = there.iter().flat_map(|text| words_of(text)).collect();
-            for word in words_of(&draft.text) {
-                if there.contains(word) {
-                    self.may_double.insert(word.to_owned());
-                }
-                if self.words[word].1 != Fate::Written {
-                    self.may_return.insert(word.to_owned());
-                }
-            }
-            for word in there {
-                let fate = &mut self.words.get_mut(word).expect("a word").1;
-                if *fate == Fate::Replaced && !draft.below_stored {
-                    *fate = Fate::Open;
-                }
-            }
+            let confirmed = self.confirmed.get(&scope).map(|(text, _)| text.as_str());
+            let confirmed: HashSet<&str> = words_of(confirmed.unwrap_or_default()).collect();
+            let twice = words_of(&here);
+            let twice = twice.filter(|word| words_of(&draft.text).any(|it| it == *word));
+            // (A late file may have a later form of a draft that was told, and written on since.)
+            let twice = twice.filter(|word| is_late || !confirmed.contains(word));
+            let twice: Vec<String> = twice.map(str::to_owned).collect();
+            self.may_return.extend(twice.iter().cloned());
+            self.may_double.extend(twice);
         }
     }
 
@@ -176,28 +184,6 @@ impl World {
         self.may_double.extend(twice);
     }
 
-    /// The file takes the place of the stored draft at the top of the composer. With that goes
-    /// what this run had written below it before the worker went: the user has it as they left
-    /// it since, or has taken that away, and this is the older one of the two.
-    fn older_ones_go(&mut self, scope: &Scope) {
-        let Some(unseen) = self.app.unseen_draft_in_composer() else {
-            return;
-        };
-        if self.app.attach_scope().as_ref() != Some(scope) {
-            return;
-        }
-        let stored = self.app.drafts.unseen.as_ref().map_or(0, |it| it.stored);
-        let left = &self.app.composer.text()[stored..];
-        let left: HashSet<&str> = words_of(left).collect();
-        for word in words_of(&unseen[..stored]) {
-            let fate = &mut self.words.get_mut(word).expect("a word").1;
-            let older = self.below_unknown.contains(word) && !left.contains(word);
-            if *fate == Fate::Written && older {
-                *fate = Fate::Open;
-            }
-        }
-    }
-
     /// `words` were sent or deleted: of one that was there twice, the other may be left.
     pub(super) fn one_of_two(&mut self, words: &[String]) {
         for word in words {
@@ -212,22 +198,23 @@ impl World {
 
     /// The app is closed (`finish_drafts_and_worker_at_quit`), and started again.
     pub(super) fn quit(&mut self, calm: bool) {
-        if self.reading.is_some() && self.dice.one_in(2) {
-            self.read_file();
-        }
         if self.dice.one_in(2) {
-            self.file_is_read();
+            self.the_file_comes_first();
         }
         self.change_file();
-        // (Read while there was no worker: it is put where the drafts are now.)
+        // (Read for a login that the app does not hear of any more.)
         if let Some((_, drafts)) = self.app.offline_drafts.unmerged_file.clone() {
             self.file_comes(&drafts);
         }
-        if let Some(owner) = self.app.pending_drafts_to_read_before_quit()
-            && let PendingDraftsLoad::Ready(drafts) = self.load(&owner)
-        {
-            self.file_comes(&drafts);
-            self.app.keep_unmerged_pending_drafts(&owner, drafts);
+        let mut is_read = true;
+        if let Some(owner) = self.app.pending_drafts_to_read_before_quit() {
+            let in_time = self.in_time(4);
+            is_read = in_time || owner != ME;
+            let loaded = in_time.then(|| self.load(&owner));
+            if let Some(PendingDraftsLoad::Ready(drafts)) = &loaded {
+                self.file_comes(drafts);
+            }
+            self.app.drafts_file_was_read_at_quit(&owner, loaded);
             self.drain();
             self.tell_all();
         }
@@ -262,6 +249,10 @@ impl World {
         if let Some(left) = self.app.take_pending_drafts_at_close() {
             self.write_file(left);
         }
+        if !is_read {
+            self.only_the_disk_has_it();
+            self.the_file_is_behind();
+        }
         self.only_a_part_is_in_the_file();
         self.newer_in_the_file();
         self.tell_all();
@@ -280,6 +271,18 @@ impl World {
             self.change_file();
         }
         self.confirmed.clear();
+        self.only_the_disk_has_it();
+        // (A run that has not read it yet has put nothing into the store that it knows nothing of.)
+        if self.app.offline_drafts.is_file_applied_for(ME) {
+            self.the_file_is_behind();
+        }
+        self.only_a_part_is_in_the_file();
+        self.tell_all();
+        self.begins_anew(false);
+    }
+
+    /// What was written last is lost, and what was sent or deleted last is back.
+    fn only_the_disk_has_it(&mut self) {
         let there = self.on_the_disk();
         self.only_open(|word| !there.contains(word));
         for (word, (_, fate)) in &self.words {
@@ -287,17 +290,13 @@ impl World {
                 self.may_return.insert(word.clone());
             }
         }
-        self.the_file_is_behind();
-        self.only_a_part_is_in_the_file();
-        self.tell_all();
-        self.begins_anew(false);
     }
 
-    /// The killed run had not read the file yet, or not changed it since: the store may have newer
-    /// drafts than the file knows of. Its text takes the place of them, or goes below them, where an
-    /// earlier form of it is there already. What a start has brought back from an older store is not
-    /// of that run, and stays all the same.
-    fn the_file_is_behind(&mut self) {
+    /// The run that has ended had not read the file yet, or not changed it since: the store may have
+    /// newer drafts than the file knows of. Its text takes the place of them, or goes below them,
+    /// where an earlier form of it is there already. What a start has brought back from an older
+    /// store is not of that run, and stays all the same.
+    pub(super) fn the_file_is_behind(&mut self) {
         let drafts = self.file.iter().flat_map(|file| &file.drafts);
         let (mut newer, mut twice) = (HashSet::new(), HashSet::new());
         for draft in drafts {
@@ -327,8 +326,6 @@ impl World {
         self.events.clear();
         self.out.clear();
         self.change = None;
-        self.reading = None;
-        self.read = None;
         self.in_view.clear();
         self.changed.clear();
         self.listed.clear();

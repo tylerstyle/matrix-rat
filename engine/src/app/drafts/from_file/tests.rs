@@ -59,9 +59,9 @@ fn damaged_oversized_newer_and_symlink_pending_drafts_are_handled_safely() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`
-/// and `WorkerCrashed` in the same batch) merges nothing; after an offline edit and
-/// respawn `LoggedIn`, both texts are kept and the file is never applied twice.
+/// What was read of `pending-drafts.json` while the worker is not live merges nothing; after an
+/// offline edit and the `LoggedIn` of the next one, both texts are kept, the store gets them as
+/// one, and the file is never applied twice.
 #[test]
 fn pending_drafts_file_never_merges_while_down_or_twice_in_one_run() {
     use crate::config::Config;
@@ -103,29 +103,23 @@ fn pending_drafts_file_never_merges_while_down_or_twice_in_one_run() {
         Some(h1),
         crate::theme::ColorScheme::Dark,
     );
-    // LoggedIn and WorkerCrashed arrive in one drained batch.
-    app.on_matrix(MatrixEvent::LoggedIn {
+    let login = || MatrixEvent::LoggedIn {
         user_id: "@alice:x".to_owned(),
-    });
+    };
+    app.on_matrix(login());
     app.on_matrix(MatrixEvent::Rooms(make_room()));
     app.on_worker_crashed(true);
-    // Taking load user while worker is down returns None, and even a direct call to
-    // restore_and_flush_pending_drafts must refuse without merging.
-    assert!(app.take_pending_drafts_load_user().is_none());
     assert!(!app.restore_and_flush_pending_drafts("@alice:x", on_disk.clone()));
 
     // User edits room B during the outage.
     app.composer.set_text("newer offline edit");
     app.save_draft();
 
-    // Respawn + LoggedIn flushes the newer edit, then puts the disk file's text above it,
-    // and never applies the file a second time.
+    // The login puts the disk file's text above the newer edit, and never applies the file a
+    // second time.
     let (h2, mut c2) = MatrixHandle::for_test();
     app.attach_worker(h2);
-    app.on_matrix(MatrixEvent::LoggedIn {
-        user_id: "@alice:x".to_owned(),
-    });
-    assert!(app.restore_and_flush_pending_drafts("@alice:x", on_disk.clone()));
+    app.on_matrix(login());
     let both = "old disk draft\n\nnewer offline edit";
     assert_eq!(app.composer.text(), both);
     let mut saves = Vec::new();
@@ -136,17 +130,12 @@ fn pending_drafts_file_never_merges_while_down_or_twice_in_one_run() {
     }
     assert_eq!(
         saves,
-        vec![
-            ("!b:x".to_owned(), "newer offline edit".to_owned()),
-            ("!b:x".to_owned(), both.to_owned())
-        ],
-        "neither draft may be lost on the way to the store"
+        vec![("!b:x".to_owned(), both.to_owned())],
+        "a store that has only the newer one could not tell that it is newer than the file"
     );
-    // A second LoggedIn (e.g. if unlink failed) must not schedule or merge the file again.
-    app.on_matrix(MatrixEvent::LoggedIn {
-        user_id: "@alice:x".to_owned(),
-    });
-    assert!(app.take_pending_drafts_load_user().is_none());
+    // A second LoggedIn (e.g. if unlink failed) must not read or merge the file again.
+    assert!(app.drafts_file_before(&login()).is_none());
+    app.on_matrix(login());
     assert!(!app.restore_and_flush_pending_drafts("@alice:x", on_disk));
     assert_eq!(app.composer.text(), both);
 }
@@ -228,75 +217,6 @@ fn a_drafts_file_read_while_down_is_written_back_with_offline_edits_at_quit() {
         ],
         "the file's B stays, and its A above this run's edit"
     );
-}
-
-/// The drafts file's text for the open room takes the place of a composer that only
-/// shows the store's older draft of that room: shown once, not merged, and saved.
-#[test]
-fn drafts_file_text_replaces_an_untouched_stored_draft_in_the_open_composer() {
-    use crate::config::Config;
-    use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
-
-    let (h1, mut c1) = MatrixHandle::for_test();
-    let mut app = App::new_in_scheme(
-        &Config::default(),
-        Box::new(crate::storage::MemStorage::default()),
-        Box::new(crate::probes::TestProbes::default()),
-        Some(h1),
-        crate::theme::ColorScheme::Dark,
-    );
-    app.on_matrix(MatrixEvent::LoggedIn {
-        user_id: "@alice:x".to_owned(),
-    });
-    app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
-        id: "!a:x".to_owned(),
-        name: "Room A".to_owned(),
-        category: RoomCategory::Room,
-        notifications: 0,
-        preview: None,
-        server_notifications: 0,
-        mention: false,
-        mentions: 0,
-        unread: false,
-        marked_unread: false,
-        avatar: None,
-        alias: None,
-        direct: false,
-        muted: false,
-        encrypted: true,
-        call_participants: 0,
-        lineage: Default::default(),
-    }]));
-    // The store's draft arrives first and is shown, untouched.
-    app.on_matrix(MatrixEvent::Draft {
-        room_id: "!a:x".to_owned(),
-        thread: None,
-        text: "See you".to_owned(),
-    });
-    assert_eq!(app.composer.text(), "See you");
-    while c1.try_recv().is_ok() {}
-
-    let file = vec![crate::app::drafts::PendingDraft {
-        room_id: "!a:x".to_owned(),
-        thread: None,
-        text: "See you at 6, bring the keys".to_owned(),
-        below_stored: false,
-    }];
-    assert!(app.restore_and_flush_pending_drafts("@alice:x", file));
-    assert_eq!(app.composer.text(), "See you at 6, bring the keys");
-    let mut saves = Vec::new();
-    while let Ok(cmd) = c1.try_recv() {
-        if let MatrixCmd::SaveDraft { room_id, text, .. } = cmd {
-            saves.push((room_id, text));
-        }
-    }
-    assert_eq!(
-        saves,
-        vec![("!a:x".to_owned(), "See you at 6, bring the keys".to_owned())]
-    );
-    // Nothing more goes to the store at the next pause: it holds what is shown.
-    app.save_draft();
-    assert!(c1.try_recv().is_err());
 }
 
 /// What the user typed over the store's draft stays, below the file's text.

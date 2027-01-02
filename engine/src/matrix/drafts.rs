@@ -61,7 +61,8 @@ fn above_written<'a>(stored: &'a str, written: &str) -> Option<&'a str> {
 }
 
 /// Whether `draft` is one of the texts `text` was put together from (a blank line between them), or it all.
-/// Blanks at the ends of either make no difference.
+/// Blanks at the ends of either make no difference. (Who has written the same words twice has them
+/// once by this: nobody can tell that from a draft that is there already.)
 pub fn holds(text: &str, draft: &str) -> bool {
     let (text, draft) = (text.trim(), draft.trim());
     if draft.is_empty() {
@@ -444,6 +445,46 @@ mod tests {
         assert_eq!(below_stored("old", "old"), "old");
         // It is not, where the stored one only ends with the same letters.
         assert_eq!(below_stored("renew", "new"), "renew\n\nnew");
+    }
+
+    /// What begins with the words that the stored one ends with may go on from it, and may be a
+    /// message of its own. Nobody can tell here, so neither loses anything: once it is changed or
+    /// taken back, what nobody has seen is still whole, and is told so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stored_draft_stays_whole_above_what_begins_with_the_same_words() {
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let room = client
+            .get_room(&RoomId::parse(ROOM).expect("a room id"))
+            .expect("the account is in the room");
+        let ways = [
+            (
+                "Meeting at 3pm\n\nThanks",
+                "Thanks\n\nCan we move it to 4pm?",
+            ),
+            ("Hi,", "Hi,\n\na question"),
+        ];
+        for thread in [None, Some("$root:localhost")] {
+            for (there, written) in ways {
+                save(&room, thread, there.to_owned()).await.expect("saved");
+                let mut drafts = StoredDrafts::default();
+                let _ = drafts.tell(ROOM, thread).expect("not told yet");
+                for text in [written, "something else", ""] {
+                    let saved = drafts.save(&room, thread, text.to_owned(), true).await;
+                    saved.expect("saved");
+                    let stored = load(&room, thread).await.expect("it can be read");
+                    let both = match text {
+                        "" => there.to_owned(),
+                        text => format!("{there}\n\n{text}"),
+                    };
+                    assert_eq!(stored, both);
+                }
+                assert_eq!(drafts.to_tell(ROOM, thread).as_deref(), Some(there));
+            }
+        }
     }
 
     /// The store of a session that ended has what the UI wrote, which did not hear so, and keeps

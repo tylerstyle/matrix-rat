@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use super::{End, Fate, World, listing, saved, words_of};
-use crate::app::drafts::{PendingDraftsLoad, Scope};
+use crate::app::drafts::Scope;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 
 /// The number of a draft that is to be stored.
@@ -88,7 +88,7 @@ impl World {
         let aside = app.drafts.aside.iter().map(|it| (&it.0.0, &it.1.text));
         let caption = open.as_ref().map(|scope| app.attach.stashed(scope));
         let unseen = app.drafts.unseen.as_ref();
-        let unseen = unseen.map(|it| (&it.text, it.stored, it.shown.is_some()));
+        let unseen = unseen.map(|it| (&it.text, it.shown.is_some()));
         let dirty = app
             .offline_drafts
             .by_owner
@@ -181,13 +181,9 @@ impl World {
             places.extend(bucket.pending_restore.values().cloned());
         }
         places.extend(kept.file_waits.values().map(|draft| draft.text.clone()));
-        let read = match &self.read {
-            Some((_, PendingDraftsLoad::Ready(drafts))) => &drafts[..],
-            _ => &[],
-        };
         let unmerged = kept.unmerged_file.iter().flat_map(|(_, drafts)| drafts);
         let files = self.file.iter().chain(&self.change);
-        let drafts = files.flat_map(|file| &file.drafts).chain(read);
+        let drafts = files.flat_map(|file| &file.drafts);
         places.extend(drafts.chain(unmerged).map(|draft| draft.text.clone()));
         places.extend(self.queue.iter().filter_map(saved).map(str::to_owned));
         let words = places.iter().flat_map(|text| words_of(text));
@@ -199,6 +195,7 @@ impl World {
     /// What the user finds in each conversation at a start in which all goes well.
     fn found_at_a_calm_start(&mut self) -> Vec<(Scope, String)> {
         self.steps.push("quit, and a calm start".to_owned());
+        self.slow = None;
         self.quit(true);
         self.settle();
         self.notice(true);

@@ -355,7 +355,7 @@ fn the_drafts_file_above_an_unseen_draft_leaves_it_unseen() {
     run.answer();
     run.app.perform(Action::Attach);
     run.app.perform(Action::OpenRoom(1));
-    run.read_file("of the file", true);
+    run.worker_is_back_with_file(&[("of the file", true)]);
     run.app.perform(Action::OpenRoom(0));
     assert_eq!(run.composer(), "/upload ");
     run.clear();
@@ -363,57 +363,42 @@ fn the_drafts_file_above_an_unseen_draft_leaves_it_unseen() {
 }
 
 /// The same text comes twice for a conversation where a command is being written: from the
-/// drafts file and from the store, which had refused that of the file, or as a message that
-/// comes back. It is there once, and as little seen as before.
+/// drafts file, and from the store, which had refused that of the file. It is there once, and as
+/// little seen as before.
 #[test]
 fn a_draft_that_comes_twice_behind_a_command_is_still_unseen() {
     for command in ["/upload ", "/me "] {
-        for (left_first, message) in [(false, ""), (false, OLD), (true, OLD), (true, "the old ")] {
+        for left_first in [false, true] {
             let mut run = Run::new(false);
-            let text = if message.is_empty() { OLD } else { message };
-            let text = text.trim();
-            if !message.is_empty() {
-                run.store.held.clear();
-                run.type_text(message);
-                run.key(KeyCode::Enter);
-            }
             match command {
                 "/upload " => run.app.perform(Action::Attach),
                 _ => run.app.stash_draft_for_command(command),
             }
-            assert_eq!(run.composer(), command);
-            if message.is_empty() {
-                run.store.full = true;
-                run.read_file(text, true);
-                run.work();
-                run.store.full = false;
-                run.answer();
-            } else {
-                run.read_file(text, true);
-                if left_first {
-                    run.app.perform(Action::OpenRoom(1));
-                }
-                run.crash();
-                run.app.perform(Action::OpenRoom(0));
+            run.store.full = true;
+            run.worker_is_back_with_file(&[(OLD, true)]);
+            run.work();
+            run.store.full = false;
+            if left_first {
+                run.app.perform(Action::OpenRoom(1));
             }
+            run.answer();
+            run.app.perform(Action::OpenRoom(0));
             assert_eq!(run.composer(), command);
-            let said = format!("{command}, left first: {left_first}, {message:?}");
-            assert_eq!(run.app.draft_text(&run.scope).trim(), text, "{said}");
+            let said = format!("{command}, left first: {left_first}");
+            assert_eq!(run.app.draft_text(&run.scope).trim(), OLD, "{said}");
             if command == "/upload " {
                 run.clear();
-                assert_eq!(run.composer().trim(), text, "{said}");
+                assert_eq!(run.composer().trim(), OLD, "{said}");
                 continue;
             }
             // The command becomes a message, which goes without what comes back above it.
             run.take_back(command.len());
             run.type_text("hi");
-            assert_eq!(run.composer(), format!("{text}\n\nhi"), "{said}");
-            if message.is_empty() {
-                run.key(KeyCode::Enter);
-                run.work();
-                assert_eq!(run.sent, ["hi"], "{said}");
-                assert_eq!(run.composer(), text, "{said}");
-            }
+            assert_eq!(run.composer(), format!("{OLD}\n\nhi"), "{said}");
+            run.key(KeyCode::Enter);
+            run.work();
+            assert_eq!(run.sent, ["hi"], "{said}");
+            assert_eq!(run.composer(), OLD, "{said}");
         }
     }
 }

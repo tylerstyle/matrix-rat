@@ -10,7 +10,7 @@ const WAITED: &str = "it waited to be sent";
 
 /// The store of a new session has messages that waited, of which the user has written the last
 /// one again before they heard of that: they had missed it. None of them is given for what the
-/// session before was told, whose text the drafts file replaces.
+/// session before was told.
 #[test]
 fn what_waited_stays_though_the_user_has_written_the_last_of_it_again() {
     for waited in ["first\n\nsecond", "second"] {
@@ -36,15 +36,8 @@ fn what_waited_stays_though_the_user_has_written_the_last_of_it_again() {
                     "{left:?}"
                 );
             } else {
-                run.read_file("of the file", false);
                 run.pause();
-                // (Below what is not known to be the user's, above what is.)
-                let all = match waited {
-                    "second" => "of the file\n\nsecond",
-                    _ => "first\n\nof the file\n\nsecond",
-                };
-                assert_eq!(run.composer(), all, "{case}");
-                assert_eq!(run.held(), run.composer(), "{case}");
+                assert_eq!((run.composer(), run.held()), (waited, waited), "{case}");
             }
         }
     }
@@ -64,43 +57,23 @@ fn what_waited_is_there_once_after_a_second_end() {
         (WAITED, false),
         (&*again, false),
     ] {
-        for quits in [false, true] {
-            let case = format!("{second:?} {taken_away} {quits}");
-            let mut run = Run::on(Store::default(), ("!a:x".to_owned(), None));
-            run.new_device_with(WAITED);
-            run.answer();
-            assert_eq!(run.composer(), WAITED);
-            run.pause();
-            if taken_away {
-                // The user has seen it, and the store does not hear of this any more.
-                run.key(KeyCode::Left);
-                run.clear();
-                assert_eq!(run.composer(), "");
-            }
-            run.new_device_with(second);
-            run.answer();
-            assert_eq!(run.composer(), second, "{case}");
-            let all = format!("{second}\n\n{KEPT}");
-            if quits {
-                run.must_log_in_again();
-                let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
-                // (Below what came back. Only where this run has kept that, too, and nobody has said
-                // that it is stored, the file has both.)
-                let [(text, below_stored)] = &left[..] else {
-                    panic!("{case}: {left:?}");
-                };
-                assert!(*below_stored || !taken_away, "{case}");
-                let whole = match below_stored {
-                    true => crate::app::drafts::above(second, text),
-                    false => text.clone(),
-                };
-                assert_eq!(whole, all, "{case}");
-            } else {
-                run.read_file(KEPT, false);
-                run.pause();
-                assert_eq!((run.composer(), run.held()), (&*all, &*all), "{case}");
-            }
+        let case = format!("{second:?} {taken_away}");
+        let mut run = Run::on(Store::default(), ("!a:x".to_owned(), None));
+        run.new_device_with(WAITED);
+        run.answer();
+        assert_eq!(run.composer(), WAITED);
+        run.pause();
+        if taken_away {
+            // The user has seen it, and the store does not hear of this any more.
+            run.key(KeyCode::Left);
+            run.clear();
+            assert_eq!(run.composer(), "");
         }
+        run.new_device_with(second);
+        run.answer();
+        assert_eq!(run.composer(), second, "{case}");
+        run.pause();
+        assert_eq!((run.composer(), run.held()), (second, second), "{case}");
     }
 }
 
@@ -156,7 +129,7 @@ fn what_comes_back_at_a_later_start_of_the_worker_is_not_written_over() {
 /// view, but without what came back since.
 #[test]
 fn a_drafts_file_from_before_drafts_came_back_replaces_nothing() {
-    for (answered_first, known) in [(false, false), (false, true), (true, false), (true, true)] {
+    for known in [false, true] {
         let store = Store {
             held: [(("!a:x".to_owned(), None), WAITED.to_owned())].into(),
             ..Store::default()
@@ -167,22 +140,13 @@ fn a_drafts_file_from_before_drafts_came_back_replaces_nothing() {
         let places = known.then(|| vec![run.scope.clone()]);
         run.app
             .on_matrix(MatrixEvent::DraftsCameBack { places, note: None });
+        run.finds_file(&[(KEPT, false)]);
         run.log_in();
-        if answered_first {
-            run.answer();
-        }
-        run.read_file(KEPT, false);
         run.work();
-        if !answered_first {
-            run.answer();
-        }
+        run.answer();
         run.pause();
         let both = format!("{WAITED}\n\n{KEPT}");
-        assert_eq!(
-            (run.composer(), run.held()),
-            (&*both, &*both),
-            "{answered_first} {known}"
-        );
+        assert_eq!((run.composer(), run.held()), (&*both, &*both), "{known}");
     }
 }
 
@@ -231,13 +195,17 @@ fn a_draft_the_file_kept_over_the_end_goes_below_what_waited_to_be_sent() {
         run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         let kept = run.quit_file().expect("the text is kept");
 
-        let mut next = Run::on(Store::default(), run.scope.clone());
-        next.new_device_with(WAITED);
+        let file = [(&*kept.text, kept.below_stored)];
+        let mut next = Run::not_logged_in(Store::default(), run.scope.clone());
         if next_run_reads {
-            next = Run::on(std::mem::take(&mut next.store), run.scope.clone());
-            next.store.first.clear();
+            next.new_device_with(WAITED);
+            let mut store = std::mem::take(&mut next.store);
+            store.first.clear();
+            next = Run::with_file(store, run.scope.clone(), &file);
+        } else {
+            next.finds_file(&file);
+            next.new_device_with(WAITED);
         }
-        next.read_file(&kept.text, kept.below_stored);
         next.work();
         assert_eq!(next.held(), both, "{stored} {next_run_reads}");
         next.answer();
@@ -248,31 +216,19 @@ fn a_draft_the_file_kept_over_the_end_goes_below_what_waited_to_be_sent() {
 
 /// A file from before the end (or of 1.9.3, which wrote it so over the end) has its text as
 /// what the user made of the stored draft. That store is gone: the text takes the place of
-/// nothing in the new one, whether the file is read before the login or after it, or written
-/// back at a quit.
+/// nothing in the new one, whether the app reads it at the login or writes it back at a quit.
 #[test]
 fn a_drafts_file_from_before_the_end_replaces_nothing_in_the_new_store() {
     let both = format!("{WAITED}\n\n{KEPT}");
     let mut run = Run::new(false);
+    run.finds_file(&[(KEPT, false)]);
     run.new_device_with(WAITED);
-    run.read_file(KEPT, false);
-    run.work();
     assert_eq!(run.held(), both);
     run.answer();
     assert_eq!(run.composer(), both);
     assert_eq!(run.after_a_restart(), both);
 
-    // The new store's was told before the file was read.
-    let mut run = Run::new(false);
-    run.new_device_with(WAITED);
-    run.answer();
-    assert_eq!(run.composer(), WAITED);
-    run.read_file(KEPT, false);
-    run.pause();
-    assert_eq!((run.composer(), run.held()), (&*both, &*both));
-    assert_eq!(run.after_a_restart(), both);
-
-    // Or it is not read at all.
+    // It is not read before the quit.
     let mut run = Run::new(false);
     run.new_device_with(WAITED);
     run.answer();
@@ -280,70 +236,31 @@ fn a_drafts_file_from_before_the_end_replaces_nothing_in_the_new_store() {
     let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
     assert_eq!(left, [(KEPT.to_owned(), true)]);
 
-    // What this run kept from the old store, and the file has a newer version of, is there in
-    // that version only.
-    for quits in [false, true] {
-        let mut run = Run::new(false);
-        run.answer();
-        run.pause();
-        run.new_device_with(WAITED);
-        run.answer();
-        assert_eq!(run.composer(), format!("{WAITED}\n\n{OLD}"));
-        if quits {
-            run.must_log_in_again();
-            let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
-            assert_eq!(left, [(both.clone(), false)]);
-        } else {
-            run.read_file(KEPT, false);
-            run.pause();
-            assert_eq!((run.composer(), run.held()), (&*both, &*both));
-        }
-    }
-
-    // Nor as that session has ended for good, too: what waited is only in this run then.
-    for again in [false, true] {
-        let mut run = Run::new(false);
-        run.new_device_with(WAITED);
-        run.answer();
-        // (Something else waited in that one.)
-        if again {
-            run.new_device_with("and so did this");
-            run.answer();
-            run.read_file(KEPT, false);
-            run.pause();
-            let all = format!("and so did this\n\n{both}");
-            assert_eq!((run.composer(), run.held()), (&*all, &*all));
-
-            run = Run::new(false);
-            run.new_device_with(WAITED);
-            run.answer();
-        }
-        match again {
-            true => {
-                run.new_device();
-                run.read_file(KEPT, false);
-                run.work();
-                assert_eq!(run.held(), both);
-            }
-            false => {
-                run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-                let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
-                assert_eq!(left, [(both.clone(), true)]);
-            }
-        }
-    }
+    // Nor as that session has ended for good, too.
+    let mut run = Run::new(false);
+    run.finds_file(&[(KEPT, false)]);
+    run.new_device_with(WAITED);
+    run.answer();
+    run.new_device_with("and so did this");
+    run.answer();
+    run.pause();
+    let all = format!("and so did this\n\n{both}");
+    assert_eq!((run.composer(), run.held()), (&*all, &*all));
 
     // Nor in the next run, if this one is killed before the store has taken it (which takes
     // nothing for a room the client does not know yet).
     for merged_first in [false, true] {
-        let mut run = Run::new(false);
-        run.store.full = true;
+        let store = Store {
+            full: true,
+            ..Store::default()
+        };
+        let mut run = Run::not_logged_in(store, ("!a:x".to_owned(), None));
+        run.finds_file(&[(KEPT, false)]);
         if merged_first {
-            run.read_file(KEPT, false);
+            run.log_in();
             run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         } else {
             run.new_device_with(WAITED);
-            run.read_file(KEPT, false);
         }
         let left = run.app.take_pending_drafts_left();
         let left = left.expect("the file is written anew").drafts;

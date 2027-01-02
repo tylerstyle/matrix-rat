@@ -8,7 +8,8 @@ use anyhow::{Result, anyhow};
 use futures::FutureExt as _;
 
 use super::{Dice, Fate, World, listing, words_of};
-use crate::app::drafts::{PendingDraftsLoad, Scope};
+use crate::app::drafts::Scope;
+use crate::app::drafts::late::ME;
 use crate::matrix::waited::{CameBack, Found, Look, Note, Place, Stores, bring_back};
 use crate::matrix::{MatrixEvent, below_stored};
 
@@ -349,6 +350,12 @@ impl World {
             self.steps.push(format!("  gone: {names:?}"));
             let there = self.in_the_stores();
             let mut lost = words_in(gone.into_iter());
+            // Nobody can say any more that they came from there. If the drafts file has not been
+            // changed since, it is newer than they are for all a start can tell.
+            self.brought.retain(|word| !lost.contains(word));
+            if !self.app.offline_drafts.is_file_applied_for(ME) {
+                self.the_file_is_behind();
+            }
             lost.retain(|word| !there.contains(word));
             self.only_open(|word| lost.contains(word));
         }
@@ -405,13 +412,9 @@ impl World {
             let stored = self.store.get(scope).cloned().unwrap_or_default();
             // The app has let go of it, or does as it hears that, which it does before this.
             let confirmed = self.confirmed.get(scope).map(|(text, _)| text);
-            let read = match &self.read {
-                Some((_, PendingDraftsLoad::Ready(drafts))) => &drafts[..],
-                _ => &[],
-            };
             let unmerged = &self.app.offline_drafts.unmerged_file;
             let files = self.file.iter().chain(&self.change);
-            let files = files.flat_map(|file| &file.drafts).chain(read);
+            let files = files.flat_map(|file| &file.drafts);
             let files = files.chain(unmerged.iter().flat_map(|(_, drafts)| drafts));
             let files = files.filter(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
             let files = files.map(|it| self.but_confirmed(scope, &it.text));
@@ -441,11 +444,10 @@ impl World {
 
     /// `text`, which the app or its file has for `scope`, without the draft that only the store has
     /// from now on, where that is above or below a text of its own. If it is in there all the same,
-    /// it must not come back twice. (Another version of it may, beside it.)
+    /// it must not come back twice.
     pub(super) fn but_confirmed(&self, scope: &Scope, text: &str) -> String {
-        let older = |whole: &str| words_of(whole).any(|word| self.in_file.contains(word));
         let confirmed = self.confirmed.get(scope);
-        let Some((whole, _)) = confirmed.filter(|(it, _)| !it.is_empty() && !older(it)) else {
+        let Some((whole, _)) = confirmed.filter(|(it, _)| !it.is_empty()) else {
             return text.to_owned();
         };
         let mut own: Vec<&str> = text.split("\n\n").collect();

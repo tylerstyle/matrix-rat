@@ -1,22 +1,31 @@
-/// What the loop does with `pending-drafts.json` after a `LoggedIn`, to its end: the
-/// load started, its answer taken, the removal that follows waited for.
-async fn reconcile_pending_drafts_on_login(
-    app: &mut crate::shell::terminal::App,
-    path: &std::path::Path,
-) {
-    let mut io = crate::shell::terminal::PendingDraftsIo::new(path.to_path_buf());
-    io.start_requested(app);
-    if io.in_flight {
-        let loaded = io.loaded.recv().await.expect("the load answers");
-        io.on_loaded(app, loaded);
-    }
-    while io.tasks.join_next().await.is_some() {}
+use super::super::worker::{MATRIX_BATCH, WorkerLoopState, drain_matrix_events};
+use super::PendingDraftsIo;
+use crate::app::App;
+use crate::matrix::MatrixEvent;
+
+/// What the loop does as `user` logs in: the file is read, and then the app hears of it.
+async fn log_in(app: &mut App, io: &mut PendingDraftsIo, user: &str) {
+    let login = MatrixEvent::LoggedIn {
+        user_id: user.to_owned(),
+    };
+    io.start_requested(app, Some(&login));
+    let loaded = io.loaded.recv().await.expect("the load answers");
+    io.on_loaded(app, loaded);
+    assert!(app.drafts_file_before(&login).is_none(), "it is read");
+    app.on_matrix(login);
+    io.start_requested(app, None);
+}
+
+/// What the loop does with the file after that, to its end.
+async fn change_what_is_to_be_changed(app: &mut App, path: &std::path::Path) {
+    let mut io = PendingDraftsIo::new(path.to_path_buf());
+    io.start_requested(app, None);
+    assert!(!io.in_flight, "nobody logs in");
     while io.changed().await.is_some() {}
 }
 
-/// A quit while the worker is down, after a `LoggedIn` whose load of
-/// `pending-drafts.json` never started (a crash came in the same batch): the quit
-/// reads the file first and writes back what it held with this run's edit.
+/// A quit while the worker is down, and `pending-drafts.json` was not read for the login: the
+/// quit reads the file first and writes back what it held with this run's edit.
 #[tokio::test]
 async fn quitting_while_down_keeps_an_unread_drafts_file_with_this_runs_edits() {
     use super::super::{App, Config};
@@ -71,13 +80,12 @@ async fn quitting_while_down_keeps_an_unread_drafts_file_with_this_runs_edits() 
     crate::shell::terminal::persist_pending_drafts_on_quit(&mut run1, &file).await;
     assert!(file.exists());
 
-    // Run 2: the crash comes with the `LoggedIn`, so no load starts; an edit in A,
-    // then a quit while still down.
+    // Run 2: an edit in A, then a quit while still down.
     let mut run2 = app(vec![room("!a:x", "Room A"), room("!b:x", "Room B")]);
     run2.on_worker_crashed(false);
     let mut io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
-    io.start_requested(&mut run2);
-    assert!(!io.in_flight, "no load while the worker is down");
+    io.start_requested(&mut run2, None);
+    assert!(!io.in_flight, "nobody logs in");
     run2.composer.set_text("text for A");
     io.finish_at_quit(&mut run2).await;
     crate::shell::terminal::persist_pending_drafts_on_quit(&mut run2, &file).await;
@@ -95,89 +103,58 @@ async fn quitting_while_down_keeps_an_unread_drafts_file_with_this_runs_edits() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A load of `pending-drafts.json` that has not come back when the quit is due (a
-/// slow disk) does not keep this run's drafts from the file: the quit reads it again,
-/// bounded, and writes it back with this run's edit.
+/// Quit while `pending-drafts.json` is being read for a login, of which the app has not heard yet:
+/// nothing was written in this run, and the file stays as it is, whether it was read by then or not
+/// (a slow disk).
 #[tokio::test]
-async fn a_quit_while_the_drafts_file_is_still_loading_reads_it_again() {
-    use super::super::{App, Config};
-    use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+async fn a_quit_while_the_drafts_file_is_read_leaves_it_as_it_is() {
+    use super::super::Config;
+    use crate::matrix::{MatrixHandle, matrix_event_channel};
 
-    let dir = std::env::temp_dir().join(format!(
-        "matrix-rat-pending-drafts-slow-load-quit-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("pending-drafts.json");
-    let room = |id: &str, name: &str| RoomSummary {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        category: RoomCategory::Room,
-        notifications: 0,
-        preview: None,
-        server_notifications: 0,
-        mention: false,
-        mentions: 0,
-        unread: false,
-        marked_unread: false,
-        avatar: None,
-        alias: None,
-        direct: false,
-        muted: false,
-        encrypted: true,
-        call_participants: 0,
-        lineage: Default::default(),
-    };
-    let app = |rooms: Vec<RoomSummary>| {
-        let (handle, _commands) = MatrixHandle::for_test();
+    let dir = crate::notify::tests::TempDir::new("pending-drafts-quit-while-read");
+    let file = dir.0.join("pending-drafts.json");
+    let written = r#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"kept"}]}"#;
+    for answers in [false, true] {
+        std::fs::write(&file, written).unwrap();
+        let (matrix, _commands) = MatrixHandle::for_test();
         let mut app = App::new_in_scheme(
             &Config::default(),
             Box::new(crate::storage::MemStorage::default()),
             Box::new(crate::probes::TestProbes::default()),
-            Some(handle),
+            Some(matrix.clone()),
             crate::theme::ColorScheme::Dark,
         );
-        app.on_matrix(MatrixEvent::LoggedIn {
+        let (events, received) = matrix_event_channel();
+        let login = || MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
-        });
-        app.on_matrix(MatrixEvent::Rooms(rooms));
-        app
-    };
-
-    // Run 1 quits while down with a draft for B.
-    let mut run1 = app(vec![room("!b:x", "Room B")]);
-    run1.on_worker_crashed(false);
-    run1.composer.set_text("text for B");
-    crate::shell::terminal::persist_pending_drafts_on_quit(&mut run1, &file).await;
-    assert!(file.exists());
-
-    // Run 2 starts its load, which does not come back; it crashes, A is edited, and
-    // the quit comes.
-    let mut run2 = app(vec![room("!a:x", "Room A"), room("!b:x", "Room B")]);
-    let mut io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
-    assert_eq!(
-        run2.take_pending_drafts_load_user().as_deref(),
-        Some("@alice:x")
-    );
-    io.in_flight = true;
-    run2.on_worker_crashed(false);
-    run2.composer.set_text("text for A");
-    io.finish_at_quit(&mut run2).await;
-    crate::shell::terminal::persist_pending_drafts_on_quit(&mut run2, &file).await;
-
-    let crate::app::PendingDraftsLoad::Ready(mut drafts) =
-        crate::app::load_pending_drafts_for_user(&file, "@alice:x")
-    else {
-        panic!("the file must still be Alice's and readable");
-    };
-    drafts.sort_by(|a, b| a.room_id.cmp(&b.room_id));
-    let texts: Vec<(&str, &str)> = drafts
-        .iter()
-        .map(|d| (d.room_id.as_str(), d.text.as_str()))
-        .collect();
-    assert_eq!(texts, vec![("!a:x", "text for A"), ("!b:x", "text for B")]);
-    let _ = std::fs::remove_dir_all(&dir);
+        };
+        let mut worker = crate::shell::terminal::WorkerLoopState {
+            matrix: Some(matrix),
+            events: Some(received),
+            alive: true,
+            held: crate::shell::terminal::external_editor::HeldEvents::default(),
+            budget: crate::shell::terminal::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+        worker.held.push(login());
+        let mut io = PendingDraftsIo::new(file.clone());
+        if answers {
+            io.start_requested(&mut app, worker.held.peek());
+        }
+        io.in_flight = true;
+        drop(events);
+        crate::shell::terminal::finish_drafts_and_worker_at_quit(
+            &mut app, worker, io, &file, false,
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            written,
+            "{answers}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -246,7 +223,7 @@ async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_f
         hold: Hold::Newer,
         reason: "newer version".to_owned(),
     });
-    reconcile_pending_drafts_on_login(&mut app2, &file).await;
+    change_what_is_to_be_changed(&mut app2, &file).await;
     crate::shell::terminal::persist_pending_drafts_on_quit(&mut app2, &file).await;
     assert_eq!(
         std::fs::read(&file).unwrap(),
@@ -263,7 +240,7 @@ async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_f
         Some(h3),
         crate::theme::ColorScheme::Dark,
     );
-    reconcile_pending_drafts_on_login(&mut app3, &file).await;
+    change_what_is_to_be_changed(&mut app3, &file).await;
     crate::shell::terminal::persist_pending_drafts_on_quit(&mut app3, &file).await;
     assert_eq!(
         std::fs::read(&file).unwrap(),
@@ -281,10 +258,9 @@ async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_f
         Some(h4),
         crate::theme::ColorScheme::Dark,
     );
-    app4.on_matrix(MatrixEvent::LoggedIn {
-        user_id: "@bob:x".to_owned(),
-    });
-    reconcile_pending_drafts_on_login(&mut app4, &file).await;
+    let mut io = PendingDraftsIo::new(file.clone());
+    log_in(&mut app4, &mut io, "@bob:x").await;
+    while io.changed().await.is_some() {}
     let mut bob_drafts = Vec::new();
     while let Ok(cmd) = c4.try_recv() {
         if let MatrixCmd::SaveDraft { text, .. } = cmd {
@@ -307,11 +283,10 @@ async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_f
         Some(h5),
         crate::theme::ColorScheme::Dark,
     );
-    app5.on_matrix(MatrixEvent::LoggedIn {
-        user_id: "@alice:x".to_owned(),
-    });
+    let mut io = PendingDraftsIo::new(file.clone());
+    log_in(&mut app5, &mut io, "@alice:x").await;
     app5.on_matrix(MatrixEvent::Rooms(make_rooms()));
-    reconcile_pending_drafts_on_login(&mut app5, &file).await;
+    while io.changed().await.is_some() {}
     assert_eq!(
         std::fs::read(&file).unwrap(),
         saved_bytes,
@@ -334,7 +309,7 @@ async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_f
             alice_drafts.push((room_id, text));
         }
     }
-    reconcile_pending_drafts_on_login(&mut app5, &file).await;
+    change_what_is_to_be_changed(&mut app5, &file).await;
     assert!(
         !file.exists(),
         "pending-drafts.json must be removed once stored for @alice:x"
@@ -377,13 +352,8 @@ async fn a_quit_leaves_the_drafts_file_until_the_store_holds_its_drafts() {
             Some(matrix.clone()),
             crate::theme::ColorScheme::Dark,
         );
-        app.on_matrix(MatrixEvent::LoggedIn {
-            user_id: "@alice:x".to_owned(),
-        });
         let mut io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
-        io.start_requested(&mut app);
-        let loaded = io.loaded.recv().await.expect("the load answers");
-        io.on_loaded(&mut app, loaded);
+        log_in(&mut app, &mut io, "@alice:x").await;
 
         let (events, received) = matrix_event_channel();
         let handed = std::iter::from_fn(|| commands.try_recv().ok());
@@ -440,24 +410,21 @@ async fn a_start_tells_of_drafts_that_are_not_back() {
     let file = dir.0.join("pending-drafts.json");
     let app = || {
         let (matrix, _commands) = MatrixHandle::for_test();
-        let mut app = App::new_in_scheme(
+        App::new_in_scheme(
             &Config::default(),
             Box::new(crate::storage::MemStorage::default()),
             Box::new(crate::probes::TestProbes::default()),
             Some(matrix),
             crate::theme::ColorScheme::Dark,
-        );
-        app.on_matrix(MatrixEvent::LoggedIn {
-            user_id: "@alice:x".to_owned(),
-        });
-        app
+        )
+    };
+    let login = |user: &str| MatrixEvent::LoggedIn {
+        user_id: user.to_owned(),
     };
     // What a start says once it has read the file.
     let starts = async || {
         let (mut app, mut io) = (app(), PendingDraftsIo::new(file.clone()));
-        io.start_requested(&mut app);
-        let loaded = io.loaded.recv().await.expect("the load answers");
-        io.on_loaded(&mut app, loaded);
+        log_in(&mut app, &mut io, "@alice:x").await;
         match app.modal.take() {
             Some(Modal::Toast(note)) => note.text.clone(),
             _ => String::new(),
@@ -470,12 +437,11 @@ async fn a_start_tells_of_drafts_that_are_not_back() {
     let written = format!(r#"{{"version":1,"owner":"@alice:x","drafts":[{drafts}]}}"#);
     std::fs::write(&file, written).unwrap();
 
-    // Without a worker the file is read at the quit alone.
+    // Not read for the login, it is read at the quit.
     let mut down = app();
+    down.on_matrix(login("@alice:x"));
     down.on_worker_crashed(false);
-    let mut io = PendingDraftsIo::new(file.clone());
-    io.start_requested(&mut down);
-    assert!(!io.in_flight);
+    let io = PendingDraftsIo::new(file.clone());
     io.finish_at_quit(&mut down).await;
     crate::shell::terminal::persist_pending_drafts_on_quit(&mut down, &file).await;
     let there = |end: &str| dir.0.join(format!("pending-drafts.json{end}")).exists();
@@ -491,31 +457,23 @@ async fn a_start_tells_of_drafts_that_are_not_back() {
     assert!(said.contains("pending-drafts.json.damaged"), "{said}");
     assert_eq!(starts().await, "");
 
-    // The folder takes its time, and the session is over before it has answered: neither the
-    // login form nor the next account hears of these files.
-    for another in [false, true] {
-        std::fs::write(&file, "{").unwrap();
-        std::fs::write(dir.0.join("pending-drafts.json.left-out"), "texts").unwrap();
-        let (mut app, mut io) = (app(), PendingDraftsIo::new(file.clone()));
-        io.start_requested(&mut app);
-        let loaded = io.loaded.recv().await.expect("the load answers");
-        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-        let bob_comes = |app: &mut App| {
-            app.on_matrix(MatrixEvent::LoggedIn {
-                user_id: "@bob:x".to_owned(),
-            });
-        };
-        if another {
-            bob_comes(&mut app);
-        }
-        io.on_loaded(&mut app, loaded);
-        if !another {
-            assert!(matches!(app.modal, Some(Modal::Login(_))));
-            bob_comes(&mut app);
-        }
-        app.on_tick();
-        assert!(app.modal.is_none(), "{another}");
-    }
+    // The session is over as soon as it has begun: neither the login form nor the next account
+    // hears of these files.
+    std::fs::write(&file, "{").unwrap();
+    std::fs::write(dir.0.join("pending-drafts.json.left-out"), "texts").unwrap();
+    let (mut app, mut io) = (app(), PendingDraftsIo::new(file.clone()));
+    io.start_requested(&mut app, Some(&login("@alice:x")));
+    let loaded = io.loaded.recv().await.expect("the load answers");
+    io.on_loaded(&mut app, loaded);
+    io.start_requested(&mut app, None);
+    assert!(app.modal.is_none(), "nobody is logged in yet");
+    app.on_matrix(login("@alice:x"));
+    app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    io.start_requested(&mut app, None);
+    assert!(matches!(app.modal, Some(Modal::Login(_))));
+    log_in(&mut app, &mut io, "@bob:x").await;
+    app.on_tick();
+    assert!(app.modal.is_none());
 }
 
 /// The session of one account ends, another one logs in, and both quit with a draft that could
@@ -556,11 +514,10 @@ async fn the_drafts_of_two_accounts_come_back_to_each() {
             Some(matrix),
             crate::theme::ColorScheme::Dark,
         );
-        app.on_matrix(MatrixEvent::LoggedIn {
-            user_id: user.to_owned(),
-        });
+        let mut io = PendingDraftsIo::new(file.clone());
+        log_in(&mut app, &mut io, user).await;
         app.on_matrix(MatrixEvent::Rooms(vec![room.clone()]));
-        reconcile_pending_drafts_on_login(&mut app, &file).await;
+        while io.changed().await.is_some() {}
         let mut back = Vec::new();
         while let Ok(command) = commands.try_recv() {
             if let MatrixCmd::SaveDraft { text, .. } = command {
@@ -626,28 +583,28 @@ async fn the_drafts_file_is_never_read_and_changed_at_once() {
         Some(matrix),
         crate::theme::ColorScheme::Dark,
     );
-    app.on_matrix(MatrixEvent::LoggedIn {
+    let login = MatrixEvent::LoggedIn {
         user_id: "@alice:x".to_owned(),
-    });
+    };
     let mut io = PendingDraftsIo::new(dir.0.join("pending-drafts.json"));
     let (ends, ended) = tokio::sync::oneshot::channel::<()>();
     io.change.spawn(async move {
         let _ = ended.await;
     });
-    io.start_requested(&mut app);
+    io.start_requested(&mut app, Some(&login));
     assert!(!io.in_flight, "the change comes first");
     drop(ends);
     io.changed().await;
-    io.start_requested(&mut app);
+    io.start_requested(&mut app, Some(&login));
     assert!(io.in_flight);
 
     // The file is to go as the read is under way.
     app.on_matrix(MatrixEvent::LoggedOut);
-    io.start_requested(&mut app);
+    io.start_requested(&mut app, None);
     assert!(io.change.is_empty(), "the read comes first");
     let loaded = io.loaded.recv().await.expect("the load answers");
     io.on_loaded(&mut app, loaded);
-    io.start_requested(&mut app);
+    io.start_requested(&mut app, None);
     assert!(!io.change.is_empty());
 }
 
@@ -793,7 +750,7 @@ async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no
     };
     let one_of = |version: u32, owner: &str| {
         format!(
-            r#"{{"version":{version},"owner":"{owner}","drafts":[{{"room_id":"!a:x","thread":null,"text":"old"}}]}}"#
+            r#"{{"version":{version},"owner":"{owner}","drafts":[{{"room_id":"!a:x","thread":null,"text":""}}]}}"#
         )
     };
     for (written, goes) in [
@@ -830,9 +787,7 @@ async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no
         app.age_sent_draft_for_test("!a:x", Duration::from_secs(60));
         app.on_worker_crashed(false);
 
-        let mut io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
-        io.start_requested(&mut app);
-        assert!(!io.in_flight, "no load while the worker is down");
+        let io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
         let worker = crate::shell::terminal::WorkerLoopState {
             matrix: None,
             events: None,
@@ -851,6 +806,212 @@ async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no
         assert_eq!(left, (!goes).then_some(written));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The folder did not answer in time as the app started, and it does as the app is quit: the file
+/// is read then, and has what was written since as well. One of a newer version stays as it is.
+#[tokio::test]
+async fn a_quit_reads_the_drafts_file_that_was_late() {
+    use super::super::{App, Config};
+    use crate::action::{Action, Pane};
+    use crate::input::InputEvent;
+    use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+    let dir = std::env::temp_dir().join(format!(
+        "matrix-rat-pending-drafts-late-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pending-drafts.json");
+    for (version, text) in [(1, "from before\n\nmine"), (999, "from before")] {
+        let written = format!(
+            r#"{{"version":{version},"owner":"@alice:x","drafts":[{{"room_id":"!a:x","thread":null,"text":"from before"}}]}}"#
+        );
+        std::fs::write(&file, &written).unwrap();
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.drafts_file_was_read("@alice:x", None);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.on_worker_crashed(false);
+        app.perform(Action::Focus(Pane::Composer));
+        app.on_event(InputEvent::Paste("mine".to_owned()));
+
+        let io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
+        let worker = crate::shell::terminal::WorkerLoopState {
+            matrix: None,
+            events: None,
+            alive: false,
+            held: crate::shell::terminal::external_editor::HeldEvents::default(),
+            budget: crate::shell::terminal::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+        crate::shell::terminal::finish_drafts_and_worker_at_quit(
+            &mut app, worker, io, &file, false,
+        )
+        .await;
+        let left = std::fs::read_to_string(&file).unwrap();
+        let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+        assert_eq!(left["drafts"][0]["text"], text);
+        assert_eq!(left["drafts"].as_array().map(Vec::len), Some(1));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The folder does not answer before the app hears of a login. That waits for two things from there,
+/// but not twice as long; and what was read by then counts.
+#[tokio::test(start_paused = true)]
+async fn a_slow_folder_has_one_limit_for_all_that_a_login_waits_for() {
+    use std::time::Duration;
+
+    use super::{PENDING_DRAFTS_IO_TIMEOUT, within_one_limit};
+
+    let after = async |wait: Option<Duration>| match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    };
+    let (soon, late) = (Duration::from_millis(100), Duration::from_millis(1900));
+    for (first, second, read, others, in_all) in [
+        (Some(soon), Some(soon), true, true, soon * 2),
+        (Some(late), None, true, false, PENDING_DRAFTS_IO_TIMEOUT),
+        (None, Some(soon), false, false, PENDING_DRAFTS_IO_TIMEOUT),
+    ] {
+        let begun = tokio::time::Instant::now();
+        let reads = async {
+            after(first).await;
+            Some(())
+        };
+        let then = async |_: Option<&()>| {
+            after(second).await;
+            vec!["left out".to_owned()]
+        };
+        let (loaded, left_out) = within_one_limit(reads, then).await;
+        assert_eq!((loaded.is_some(), !left_out.is_empty()), (read, others));
+        assert_eq!(begun.elapsed(), in_all);
+    }
+}
+
+/// The app is quit while the folder is being asked. If it has drafts that nobody else has, it waits
+/// for the answer, which comes by the limit of the question, or that bit later which a timer may
+/// be; and the folder is asked no second time, which would find the file here. Without an answer the
+/// file stays as it is. Without anything to save the quit does not wait for one.
+#[tokio::test(start_paused = true)]
+async fn a_quit_hears_the_answer_of_the_folder_and_asks_it_nothing_twice() {
+    use std::time::Duration;
+
+    use super::super::{App, Config};
+    use crate::app::PendingDraftsLoad;
+    use crate::matrix::{MatrixHandle, RoomCategory, RoomSummary};
+
+    let room = || RoomSummary {
+        id: "!a:x".to_owned(),
+        name: "Room".to_owned(),
+        category: RoomCategory::Room,
+        notifications: 0,
+        preview: None,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        marked_unread: false,
+        avatar: None,
+        alias: None,
+        direct: false,
+        muted: false,
+        encrypted: true,
+        call_participants: 0,
+        lineage: Default::default(),
+    };
+    let dir = crate::notify::tests::TempDir::new("pending-drafts-asked-once");
+    let file = dir.0.join("pending-drafts.json");
+    let written = r#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"from before"}]}"#;
+    std::fs::write(&file, written).unwrap();
+    let from_before = || crate::app::load_pending_drafts_for_user(&file, "@alice:x");
+    let limit = super::PENDING_DRAFTS_IO_TIMEOUT;
+    let (soon, a_bit) = (Duration::from_millis(100), Duration::from_millis(1));
+    for (has_drafts, after, answer, left) in [
+        (true, limit + a_bit, None, None),
+        (
+            true,
+            limit + a_bit,
+            Some(from_before()),
+            Some("from before\n\nmine"),
+        ),
+        (true, soon, Some(PendingDraftsLoad::Missing), Some("mine")),
+        (
+            true,
+            soon,
+            Some(PendingDraftsLoad::OtherOwner),
+            Some("mine"),
+        ),
+        (false, limit + a_bit, None, None),
+    ] {
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.drafts_file_was_read("@alice:x", None);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![room()]));
+        app.on_worker_crashed(false);
+        if has_drafts {
+            app.composer.set_text("mine");
+        }
+        let mut io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
+        io.in_flight = true;
+        let back = io.back.clone();
+        io.tasks.spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = back.send(("@alice:x".to_owned(), answer, Vec::new()));
+        });
+        let begun = tokio::time::Instant::now();
+        io.finish_at_quit(&mut app).await;
+        let waited = match has_drafts {
+            true => after,
+            // (And what every read gets that is under way.)
+            false => Duration::from_millis(250 + 500),
+        };
+        assert_eq!(begun.elapsed(), waited);
+        let to_write = app.take_unsaved_drafts_for_quit();
+        let to_write = to_write.map(|file| file.drafts[0].text.clone());
+        assert_eq!(to_write.as_deref(), left);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+    }
 }
 
 /// The drafts file is being changed as the app is quit, on a slow disk: that ends before
@@ -1041,6 +1202,7 @@ fn pending_drafts_timeout_locks_file_and_startup_sweeps_written_halves() {
         Some(h),
         crate::theme::ColorScheme::Dark,
     );
+    app.drafts_file_was_read("@alice:x", None);
     app.on_matrix(MatrixEvent::LoggedIn {
         user_id: "@alice:x".to_owned(),
     });
@@ -1063,7 +1225,6 @@ fn pending_drafts_timeout_locks_file_and_startup_sweeps_written_halves() {
         call_participants: 0,
         lineage: Default::default(),
     }]));
-    crate::shell::terminal::apply_loaded_pending_drafts(&mut app, "@alice:x", Err(()));
     app.on_worker_crashed(false);
     app.composer.set_text("new offline text");
     assert!(
@@ -1072,4 +1233,159 @@ fn pending_drafts_timeout_locks_file_and_startup_sweeps_written_halves() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A turn of the loop, as far as the worker's news and the file go.
+fn turn(app: &mut App, worker: &mut WorkerLoopState, io: &mut PendingDraftsIo) {
+    io.start_requested(app, worker.held.peek());
+    if !worker.may_hear(app) {
+        return;
+    }
+    let ready = worker.events.as_mut().and_then(|it| it.try_recv().ok());
+    if let Some(next) = worker.held.pop().or(ready) {
+        let events = worker.events.as_mut();
+        let stop = drain_matrix_events(next, &mut worker.held, events, app, MATRIX_BATCH);
+        assert_eq!(stop, None);
+    }
+}
+
+/// A login that is to wait for the drafts file goes back to where it was, also in front of what is
+/// held behind it: the app hears of neither.
+#[test]
+fn a_login_that_waits_for_the_drafts_file_stays_in_front() {
+    use super::super::Config;
+    use crate::matrix::{MatrixHandle, SyncStatus};
+
+    let (handle, _commands) = MatrixHandle::for_test();
+    let mut app = App::new_in_scheme(
+        &Config::default(),
+        Box::new(crate::storage::MemStorage::default()),
+        Box::new(crate::probes::TestProbes::default()),
+        Some(handle),
+        crate::theme::ColorScheme::Dark,
+    );
+    for behind in [false, true] {
+        let mut held = crate::shell::terminal::external_editor::HeldEvents::default();
+        if behind {
+            held.push(MatrixEvent::Sync(SyncStatus::Synced));
+        }
+        let login = MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        };
+        let stop = drain_matrix_events(login, &mut held, None, &mut app, MATRIX_BATCH);
+        assert_eq!(stop, None);
+        assert!(!app.is_account("@alice:x"));
+        assert_eq!(held.len(), 1 + usize::from(behind));
+        assert!(matches!(held.pop(), Some(MatrixEvent::LoggedIn { .. })));
+    }
+}
+
+/// The folder is slow as the app starts. Until it has read what an earlier run left, the app does
+/// not hear that somebody is logged in, nor anything that the worker says after that. So nothing
+/// can be written into the store that the file knows nothing of: if this run were killed now, the
+/// next start would put the file's text in its place. What the worker said comes in its order.
+#[tokio::test]
+async fn nothing_is_stored_before_the_drafts_file_is_read() {
+    use super::super::Config;
+    use crate::input::InputEvent;
+    use crate::matrix::{
+        MatrixCmd, MatrixHandle, RoomCategory, RoomSummary, SyncStatus, matrix_event_channel,
+    };
+
+    let dir = crate::notify::tests::TempDir::new("pending-drafts-read-first");
+    let file = dir.0.join("pending-drafts.json");
+    std::fs::write(
+        &file,
+        br#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"from before"}]}"#,
+    )
+    .unwrap();
+    let (matrix, mut commands) = MatrixHandle::for_test();
+    let mut app = App::new_in_scheme(
+        &Config::default(),
+        Box::new(crate::storage::MemStorage::default()),
+        Box::new(crate::probes::TestProbes::default()),
+        Some(matrix.clone()),
+        crate::theme::ColorScheme::Dark,
+    );
+    let (events, received) = matrix_event_channel();
+    let room = RoomSummary {
+        id: "!a:x".to_owned(),
+        name: "Room A".to_owned(),
+        category: RoomCategory::Room,
+        notifications: 0,
+        preview: None,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        marked_unread: false,
+        avatar: None,
+        alias: None,
+        direct: false,
+        muted: false,
+        encrypted: true,
+        call_participants: 0,
+        lineage: Default::default(),
+    };
+    for event in [
+        MatrixEvent::Sync(SyncStatus::Connecting),
+        MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        },
+        MatrixEvent::Rooms(vec![room]),
+        MatrixEvent::Sync(SyncStatus::Synced),
+    ] {
+        events.send(event).unwrap();
+    }
+    let mut worker = WorkerLoopState {
+        matrix: Some(matrix),
+        events: Some(received),
+        alive: true,
+        held: crate::shell::terminal::external_editor::HeldEvents::default(),
+        budget: crate::shell::terminal::WorkerRestartBudget::default(),
+        restart_at: None,
+        dying_client: None,
+        fence_deadline: None,
+    };
+    let mut io = PendingDraftsIo::new(file);
+    let (answers, answered) = tokio::sync::oneshot::channel::<()>();
+    io.change.spawn(async move {
+        let _ = answered.await;
+    });
+    // Who sees a room writes.
+    let writes = |app: &mut App, text: &str| {
+        if app.open_room_id().is_some() {
+            app.on_event(InputEvent::Paste(text.to_owned()));
+            app.flush_draft();
+        }
+    };
+    let mut stored = || -> Vec<String> {
+        let all = std::iter::from_fn(|| commands.try_recv().ok());
+        let drafts = all.filter_map(|command| match command {
+            MatrixCmd::SaveDraft { text, .. } => Some(text),
+            _ => None,
+        });
+        drafts.collect()
+    };
+    for _ in 0..5 {
+        turn(&mut app, &mut worker, &mut io);
+        writes(&mut app, "mine");
+    }
+    assert_eq!(stored(), [""; 0], "the file is not read");
+    assert!(!app.is_account("@alice:x"));
+    assert_eq!(app.sync, Some(SyncStatus::Connecting), "that came before");
+
+    drop(answers);
+    io.changed().await;
+    turn(&mut app, &mut worker, &mut io);
+    let loaded = io.loaded.recv().await.expect("the load answers");
+    io.on_loaded(&mut app, loaded);
+    for _ in 0..3 {
+        turn(&mut app, &mut worker, &mut io);
+    }
+    assert_eq!(app.sync, Some(SyncStatus::Synced));
+    assert_eq!(app.composer.text(), "from before");
+    assert_eq!(stored(), ["from before"]);
+    writes(&mut app, ", and mine");
+    assert_eq!(stored(), ["from before, and mine"]);
 }

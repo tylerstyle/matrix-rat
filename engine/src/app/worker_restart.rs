@@ -221,23 +221,6 @@ impl App {
         std::mem::take(&mut self.worker_restart_requested)
     }
 
-    /// Returns the newly logged-in account ID once while the worker is live so the
-    /// terminal shell can load and flush `pending-drafts.json` only after `LoggedIn`.
-    /// Leaves the request queued if the worker crashed or entered restart backoff before
-    /// the load started.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn take_pending_drafts_load_user(&mut self) -> Option<String> {
-        if !self.worker_live() {
-            return None;
-        }
-        let wanted = self.pending_drafts_load_user.as_deref()?;
-        if !self.is_account(wanted) || self.offline_drafts.is_file_applied_for(wanted) {
-            self.pending_drafts_load_user = None;
-            return None;
-        }
-        self.pending_drafts_load_user.take()
-    }
-
     /// Returns `true` once after explicit logout so the terminal shell removes
     /// `pending-drafts.json` and any set-aside or half-written siblings, and the browser's what
     /// a page left ([`Self::drafts_of_a_page_that_goes`]).
@@ -467,7 +450,6 @@ impl App {
             ));
         }
         self.save_draft();
-        self.flush_offline_drafts();
         let user_info_args = match &self.modal {
             Some(Modal::UserInfo(popup)) => Some((popup.user_id.clone(), popup.room_id.clone())),
             _ => None,

@@ -4,6 +4,8 @@
 use std::collections::hash_map::Entry;
 
 use super::above;
+#[cfg(not(target_family = "wasm"))]
+use super::file::PendingDraftsLoad;
 use super::file::{PendingDraft, PendingDraftsFile};
 use super::offline::OfflineDraft;
 use crate::app::App;
@@ -18,7 +20,15 @@ impl App {
             && !self.logged_out
             && !self.offline_drafts.file_is_last
         {
-            for (scope, text) in self.refused_drafts() {
+            let refused = self.refused_drafts();
+            let file = &self.offline_drafts;
+            if !refused.is_empty() && (file.file_locked || file.is_file_late_for(&owner)) {
+                tracing::warn!(
+                    count = refused.len(),
+                    "skipping pending offline drafts write because an existing drafts file is locked or did not answer"
+                );
+            }
+            for (scope, text) in refused {
                 let draft = OfflineDraft {
                     text: self.drafts.to_store(&scope, text),
                     below_stored: !self.drafts.told.contains(&scope),
@@ -58,6 +68,10 @@ impl App {
         let owner = quit_owner.or_else(|| read.as_ref().map(|(owner, _)| owner.clone()))?;
         let read = read.filter(|(file_owner, _)| *file_owner == owner);
         let was_read = read.is_some();
+        if !was_read && self.offline_drafts.is_file_late_for(&owner) {
+            tracing::warn!("skipping pending offline drafts write because the file did not answer");
+            return None;
+        }
         // (What waits for its room to be listed stays: the store may refuse it as the app
         // closes.)
         let bucket = self.offline_drafts.by_owner.get_mut(&owner);
@@ -76,7 +90,9 @@ impl App {
         }
         // The file as read but not merged: what it holds goes above what this run wrote, as
         // where it is merged.
-        if let Some((_, file_drafts)) = read {
+        if let Some((_, mut file_drafts)) = read {
+            self.offline_drafts
+                .without_what_was_told(&owner, &mut file_drafts);
             for draft in file_drafts {
                 let PendingDraft {
                     room_id,
@@ -85,48 +101,25 @@ impl App {
                     below_stored,
                 } = draft;
                 let scope = (room_id, thread);
-                if scope.0.is_empty()
-                    || self.offline_drafts.was_stored_before(&owner, &scope, &text)
-                {
+                if scope.0.is_empty() {
                     continue;
                 }
-                // Nobody has touched it (see `take_untouched`), be it that this run has put it
-                // into a new store as it was.
-                let kept = &self.offline_drafts;
-                let untouched = |text: &String| kept.is_as_told(&owner, &scope, text);
+                let below_stored = below_stored || self.offline_drafts.may_have_its_own(&scope);
                 // This run's own draft there is in the store by now, and is not written in
                 // plain text: it stays, and the file's goes below it.
-                let resent = resend_only.get(&scope).map(|draft| &draft.text);
-                let sent = self.drafts.stored.get(&scope);
-                let ours = resent.is_some_and(|text| !untouched(text))
-                    || (self.drafts.sent_by_us.contains_key(&scope)
-                        && !sent.is_some_and(untouched));
-                match dirty.entry(scope.clone()) {
+                let ours =
+                    resend_only.contains_key(&scope) || self.drafts.sent_by_us.contains_key(&scope);
+                match dirty.entry(scope) {
                     Entry::Occupied(mut written) => {
                         let written = written.get_mut();
-                        if untouched(&written.text) {
-                            written.text =
-                                kept.with_file(&owner, &scope, &written.text, text, below_stored);
-                        } else if !holds(&written.text, &text) {
+                        if !holds(&written.text, &text) {
                             written.text = above(&text, &written.text);
                         }
-                        written.below_stored &=
-                            below_stored || kept.stays_below(&owner, &scope, &written.text);
+                        written.below_stored &= below_stored;
                     }
                     Entry::Vacant(_) if ours && text.trim().is_empty() => {}
                     Entry::Vacant(free) => {
-                        // (What nobody has touched is in the store, and goes with it.)
-                        let told = kept.as_told(&owner, &scope);
-                        let whole = kept.with_file(&owner, &scope, &told, text.clone(), false);
-                        // (All of what came back stays, so the file's goes below it. Were both
-                        // written, the next start would put them below it: until the user was
-                        // told, it says once more that this came back.)
-                        let all_stays = kept.is_new(&scope) && whole == above(&told, &text);
-                        let below_stored = below_stored
-                            || ours
-                            || all_stays
-                            || kept.stays_below(&owner, &scope, &whole);
-                        let text = if below_stored { text } else { whole };
+                        let below_stored = below_stored || ours;
                         free.insert(OfflineDraft { text, below_stored });
                     }
                 }
@@ -148,9 +141,10 @@ impl App {
 
     /// The account whose `pending-drafts.json` a quit would write over unread, or leave with
     /// drafts that the next start would take for newer than those this run has stored: its
-    /// file was neither merged in this run nor read and kept (`unmerged_file`). The terminal
+    /// file was neither merged in this run nor read and kept (`unmerged_file`). One that was
+    /// late is left to the next start if this run has stored nothing (`slow_file.rs`). The terminal
     /// shell reads the file first and hands it over
-    /// ([`Self::keep_unmerged_pending_drafts`]), so that a quit never loses what an earlier
+    /// ([`Self::drafts_file_was_read_at_quit`]), so that a quit never loses what an earlier
     /// run left there, nor what this one wrote.
     #[cfg(not(target_family = "wasm"))]
     pub fn pending_drafts_to_read_before_quit(&mut self) -> Option<String> {
@@ -165,21 +159,53 @@ impl App {
             self.offline_drafts.unmerged_file = Some((owner, drafts));
         }
         self.snapshot_open_draft_for_quit();
-        let quit_owner = self.offline_drafts.quit_owner(self.user_id.as_deref());
-        let owner = quit_owner.or_else(|| self.offline_drafts.file_due.clone())?;
-        let held = self
-            .offline_drafts
-            .unmerged_file
-            .as_ref()
-            .is_some_and(|(file_owner, _)| *file_owner == owner);
-        (!held && !self.offline_drafts.is_file_applied_for(&owner)).then_some(owner)
+        if self.texts_out() {
+            // (Once the send queue has such a message, its text goes from the store.)
+            let owner = self.user_id.as_deref();
+            self.offline_drafts.stores_without_file(owner);
+        }
+        let file = &self.offline_drafts;
+        let quit_owner = file.quit_owner(self.user_id.as_deref());
+        let owner = quit_owner.or_else(|| file.due_at_quit().cloned())?;
+        let held = file.unmerged_file.as_ref();
+        let held = held.is_some_and(|(file_owner, _)| *file_owner == owner);
+        // (For a login that the app has not heard of: there was none.)
+        let is_read = file.file_read_for.as_ref() == Some(&owner) && !file.is_file_late_for(&owner);
+        (!held && !is_read && !file.is_file_applied_for(&owner)).then_some(owner)
+    }
+
+    /// `pending-drafts.json` was read for `owner` before the app closes
+    /// ([`Self::pending_drafts_to_read_before_quit`]). `None`: it did not answer in time. Then it is
+    /// left as it is, and so is one of a later version: what nobody has read is not written over.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn drafts_file_was_read_at_quit(&mut self, owner: &str, loaded: Option<PendingDraftsLoad>) {
+        match loaded {
+            Some(PendingDraftsLoad::Ready(drafts)) => {
+                self.offline_drafts.clear_file_locked();
+                self.keep_unmerged_pending_drafts(owner, drafts);
+            }
+            // Nothing of this account's is there (any more).
+            Some(
+                PendingDraftsLoad::Missing
+                | PendingDraftsLoad::OtherOwner
+                | PendingDraftsLoad::DamagedSetAside,
+            ) => {
+                self.offline_drafts.clear_file_locked();
+                self.offline_drafts.file_is_not_late_for(owner);
+            }
+            Some(PendingDraftsLoad::Locked) => {
+                self.offline_drafts.mark_file_locked();
+                self.offline_drafts.file_is_not_late_for(owner);
+            }
+            None => self.offline_drafts.file_is_late_for(owner),
+        }
     }
 
     /// Takes `pending-drafts.json` as read at quit for `owner`
     /// ([`Self::pending_drafts_to_read_before_quit`]): merged as at any other time if there is
     /// a worker to store it, else kept for the quit write.
     #[cfg(not(target_family = "wasm"))]
-    pub fn keep_unmerged_pending_drafts(&mut self, owner: &str, drafts: Vec<PendingDraft>) {
+    fn keep_unmerged_pending_drafts(&mut self, owner: &str, drafts: Vec<PendingDraft>) {
         if self.worker_live() && self.is_account(owner) {
             self.restore_and_flush_pending_drafts(owner, drafts);
         } else if !owner.is_empty() {

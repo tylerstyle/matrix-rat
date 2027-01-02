@@ -306,6 +306,14 @@ impl HeldEvents {
         Some(event)
     }
 
+    /// `event`, which [`Self::pop`] gave last, goes back to where it was.
+    pub fn put_back(&mut self, event: MatrixEvent) {
+        if self.session_start > 0 || Self::is_session_boundary(&event) {
+            self.session_start += 1;
+        }
+        self.events.push_front(event);
+    }
+
     /// Drops every queued event (used when the receiving end closes).
     #[allow(dead_code)]
     pub fn clear(&mut self) {
@@ -323,6 +331,31 @@ impl HeldEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A login goes back in front of all that came after it, and a snapshot of the session it
+    /// begins takes the place of none before it.
+    #[test]
+    fn an_event_that_is_put_back_comes_first_again() {
+        let login = || MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        };
+        let mut held = HeldEvents::default();
+        held.push(login());
+        held.push(MatrixEvent::Rooms(Vec::new()));
+        let first = held.pop().unwrap();
+        held.put_back(first);
+        held.push(MatrixEvent::Rooms(Vec::new()));
+        assert_eq!(held.len(), 2);
+        assert!(matches!(held.pop(), Some(MatrixEvent::LoggedIn { .. })));
+        assert!(matches!(held.pop(), Some(MatrixEvent::Rooms(_))));
+
+        held.push(MatrixEvent::Rooms(Vec::new()));
+        held.push(login());
+        let first = held.pop().unwrap();
+        held.put_back(first);
+        held.push(MatrixEvent::Rooms(Vec::new()));
+        assert_eq!(held.len(), 3);
+    }
 
     #[test]
     fn logged_out_acts_as_session_boundary_for_snapshots() {

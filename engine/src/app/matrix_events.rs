@@ -309,9 +309,12 @@ impl App {
                     self.load_notes(&user_id);
                 }
                 self.explicit_logout = false;
-                #[cfg(not(target_family = "wasm"))]
-                if !self.is_demo() && !self.offline_drafts.is_file_applied_for(&user_id) {
-                    self.pending_drafts_load_user = Some(user_id.clone());
+                let file_read_for = self.offline_drafts.file_read_for.take();
+                // (Only where the worker had gone before its last news were heard, at a quit.)
+                if file_read_for.as_ref() != Some(&user_id)
+                    && !self.is_demo()
+                    && !self.offline_drafts.is_file_applied_for(&user_id)
+                {
                     self.offline_drafts.file_due_for(&user_id);
                 }
                 self.user_id = Some(user_id);
@@ -324,7 +327,7 @@ impl App {
                 self.offline_drafts.no_answers_come();
                 self.offline_drafts.all_came_back();
                 // (Before the rooms and the drafts of the store, which may come right after.)
-                if !self.take_in_what_a_page_left() {
+                if !self.take_in_what_was_read() {
                     self.flush_offline_drafts();
                 }
                 self.reopen_begun_chat();

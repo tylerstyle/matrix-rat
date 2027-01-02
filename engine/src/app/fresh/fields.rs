@@ -183,8 +183,6 @@ fields!(App {
     edits,
     explicit_logout,
     #[cfg(not(target_family = "wasm"))]
-    pending_drafts_load_user,
-    #[cfg(not(target_family = "wasm"))]
     pending_drafts_remove_requested,
     unread,
     complete,

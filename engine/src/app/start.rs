@@ -362,8 +362,6 @@ impl App {
             drafts: Default::default(),
             offline_drafts: Default::default(),
             explicit_logout: false,
-            #[cfg(not(target_family = "wasm"))]
-            pending_drafts_load_user: None,
             pending_drafts_remove_requested: false,
             unread: Default::default(),
             complete: Default::default(),

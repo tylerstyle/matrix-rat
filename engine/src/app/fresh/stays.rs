@@ -284,18 +284,6 @@ pub(super) const STAYS: &[Stays] = &[
     },
     Stays {
         when: When::ForItsAccount,
-        why: "what the store that this run began with held, as long as the account's drafts \
-              file may still be read: a text that is in both was stored before",
-        fields: &["offline_drafts.first_told"],
-    },
-    Stays {
-        when: When::ForItsAccount,
-        why: "what the account's new stores held of their own: no text of its drafts file, \
-              which is older, may take the place of what came back there",
-        fields: &["offline_drafts.new_stores"],
-    },
-    Stays {
-        when: When::ForItsAccount,
         why: "what the store of the session that has just ended was given last: what of it that \
               has kept is said after this",
         fields: &["offline_drafts.given"],

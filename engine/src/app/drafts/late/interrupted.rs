@@ -3,10 +3,18 @@
 
 use std::time::Duration;
 
-use super::{KEPT, ME, OLD, Run};
+use super::{KEPT, ME, OLD, Run, Store};
 use crate::action::Action;
 use crate::input::KeyCode;
 use crate::matrix::{MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget};
+
+/// A store that is empty, and stays so (a full disk).
+fn takes_nothing() -> Store {
+    Store {
+        full: true,
+        ..Store::default()
+    }
+}
 
 /// Typed without a connection before the stored draft came, and deleted again: only the
 /// stored one is left, also where it was kept for the worker meanwhile.
@@ -261,9 +269,7 @@ fn a_session_that_ends_for_good_takes_no_draft_with_it() {
     for of_the_file in [false, true] {
         let mut run = Run::new(false);
         if of_the_file {
-            run.store.held.clear();
-            run.store.full = true;
-            run.read_file(KEPT, false);
+            run = Run::with_file(takes_nothing(), run.scope.clone(), &[(KEPT, false)]);
             run.pause();
             assert!(!run.file_goes(), "the store has not taken it");
             run.store.full = false;
@@ -291,9 +297,7 @@ fn a_draft_deleted_as_its_store_goes_leaves_no_empty_one_behind() {
             let ended = || {
                 let mut run = Run::new(false);
                 if of_the_file {
-                    run.store.held.clear();
-                    run.store.full = true;
-                    run.read_file(KEPT, false);
+                    run = Run::with_file(takes_nothing(), run.scope.clone(), &[(KEPT, false)]);
                     run.pause();
                 } else {
                     run.answer();

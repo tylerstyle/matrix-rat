@@ -169,10 +169,6 @@ impl App {
         self.offline_drafts.clear();
         self.reopen_room = None;
         self.explicit_logout = true;
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.pending_drafts_load_user = None;
-        }
         self.pending_drafts_remove_requested = true;
         self.remove_all_notes();
         self.pending_pastes.clear();

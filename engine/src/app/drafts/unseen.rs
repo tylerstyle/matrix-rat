@@ -15,9 +15,6 @@ use crate::time::Instant;
 pub(super) struct Unseen {
     pub(super) scope: Scope,
     pub(super) text: String,
-    /// So much of it, from the top, is what the store held as this session began. The rest,
-    /// or all of it, comes from elsewhere: the drafts file, or what the user wrote before.
-    pub(super) stored: usize,
     /// Since when it is in the composer, for the user to see. `None` while it is behind a
     /// command or an edit.
     pub(super) shown: Option<Instant>,
@@ -27,25 +24,24 @@ pub(super) struct Unseen {
 }
 
 impl Unseen {
-    /// What is unseen in `scope` after `text` came above what was (`below`). `stored`: so many
-    /// bytes of it are the store's; `None` for a text of the user's own, which is unseen only
-    /// above something that is. A text that was there already was not `put_in` once more: what
-    /// was unseen still is, and no more than that.
+    /// What is unseen in `scope` after `text` came above what was (`below`). One that is not
+    /// `new` is the user's own, and is unseen only above something that is. A text that was
+    /// there already was not `put_in` once more: what was unseen still is, and no more than
+    /// that.
     fn with_above(
         below: Option<Self>,
         scope: &Scope,
         text: &str,
         put_in: bool,
-        stored: Option<usize>,
+        new: bool,
     ) -> Option<Self> {
-        if !put_in || (stored.is_none() && below.is_none()) {
+        if !put_in || (!new && below.is_none()) {
             return below;
         }
         let (below, reply) = below.map(|it| (it.text, it.reply)).unwrap_or_default();
         Some(Self {
             scope: scope.clone(),
             text: above(text, &below),
-            stored: stored.unwrap_or_default(),
             shown: None,
             reply,
         })
@@ -109,7 +105,7 @@ impl App {
         let before = self.draft_text(scope);
         self.put_back_open(scope, text, marks);
         let put_in = self.draft_text(scope) != before;
-        self.drafts.unseen = Unseen::with_above(below, scope, text, put_in, new.then_some(0));
+        self.drafts.unseen = Unseen::with_above(below, scope, text, put_in, new);
         self.note_unseen_draft();
     }
 
@@ -162,21 +158,15 @@ impl App {
 
     /// Puts `text` into `scope`, which is not the open conversation
     /// ([`Self::put_back_waiting`]), and returns the draft there. It came by itself: if it
-    /// waits for a command there, opening that does not show it. `stored`: so many bytes of it
-    /// are the store's; `None` for a text of the user's own that comes back, which is unseen
-    /// only above something that is.
-    pub(super) fn put_unseen_elsewhere(
-        &mut self,
-        scope: &Scope,
-        text: &str,
-        stored: Option<usize>,
-    ) -> String {
+    /// waits for a command there, opening that does not show it. One that is not `new` is the
+    /// user's own and comes back: it is unseen only above something that is.
+    pub(super) fn put_unseen_elsewhere(&mut self, scope: &Scope, text: &str, new: bool) -> String {
         // (The conversation may have been left just now.)
         self.note_unseen_draft();
         let before = self.waiting_draft(scope).unwrap_or_default();
         let now = self.put_back_waiting(scope.0.clone(), scope.1.clone(), text);
         let below = self.drafts.unseen_elsewhere.remove(scope);
-        let unseen = Unseen::with_above(below, scope, text, now != before, stored);
+        let unseen = Unseen::with_above(below, scope, text, now != before, new);
         if let Some(unseen) = unseen
             && self.waits_behind(scope, &unseen.text)
         {

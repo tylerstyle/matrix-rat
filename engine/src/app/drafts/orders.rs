@@ -3,7 +3,7 @@
 //! one of its own, so that it can be told what became of it.
 //!
 //! What is not in it: a logout, a room that is left (its drafts go with it), files that are
-//! attached, a drafts file that cannot be read, and what a page of the browser leaves to the next
+//! attached, a drafts file of a later version, and what a page of the browser leaves to the next
 //! one. Another account writes one draft, and is seen to have nothing of all this.
 //!
 //! | File | Holds |
@@ -33,7 +33,7 @@ use worker::First;
 
 use super::late::ME;
 use super::offline::OfflineDraft;
-use super::{App, PendingDraftsFile, PendingDraftsLoad, Scope};
+use super::{App, PendingDraftsFile, Scope};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::matrix::waited::Note;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
@@ -102,6 +102,8 @@ enum Ends {
     OnNewDevices,
     /// So it is, and see [`World::cuts`].
     CutShort,
+    /// As on new devices, and see [`World::slow`].
+    WithASlowFolder,
 }
 
 struct World {
@@ -123,8 +125,10 @@ struct World {
     /// another page takes that over. Reads of the store fail, and old stores are gone. With dice
     /// of their own, too.
     cuts: Option<Dice>,
-    /// The user misses what waited, sessions end for good more often, and the drafts file is
-    /// read late.
+    /// The folder of the drafts file may not answer in time: as somebody logs in, and there at the
+    /// next login or as the app closes, or not even then. With dice of their own, too.
+    slow: Option<Dice>,
+    /// The user misses what waited, and sessions end for good more often.
     misses: bool,
     /// The stores of the sessions that ended for good, the oldest first.
     asides: Vec<Aside>,
@@ -136,8 +140,7 @@ struct World {
     /// them: of these there is no other copy, so none of their words may ever be there twice. And
     /// whether the same session goes on with what each was put below.
     confirmed: HashMap<Scope, (String, bool)>,
-    /// What the store holds is in the drafts file as well. That is read soon, and the store
-    /// tells its draft late, and takes nothing at first.
+    /// What the store holds is in the drafts file as well, and the store takes nothing at first.
     from_both: bool,
     /// What was done so far, for the message of a failure; and what there was after it.
     steps: Vec<String>,
@@ -166,11 +169,9 @@ struct World {
     known: Vec<&'static str>,
     listed: Vec<&'static str>,
 
-    /// `pending-drafts.json`, what it is being changed to, and a read of it.
+    /// `pending-drafts.json`, and what it is being changed to.
     file: Option<PendingDraftsFile>,
     change: Option<PendingDraftsFile>,
-    reading: Option<String>,
-    read: Option<(String, PendingDraftsLoad)>,
 
     words: BTreeMap<String, (Scope, Fate)>,
     /// The words the user has seen since the app was started: typed, opened, or in the
@@ -184,16 +185,10 @@ struct World {
     /// has a text with them as well, or they are in the store below a draft that the app was
     /// not told before the worker went, so that it cannot know they are.
     may_double: HashSet<String>,
-    /// What the drafts file had as the session ended, if that was not read yet: another version of
-    /// one of them, perhaps.
-    in_file: HashSet<String>,
     /// The app has kept these though the store had them, for nobody had said so.
     unsaid: HashSet<String>,
     /// Starts have put them into the store from older ones.
     brought: HashSet<String>,
-    /// The last kind of them by itself ([`Self::below_the_unknown`]): of these alone the copy at
-    /// the top of the composer may go ([`Self::older_ones_go`]).
-    below_unknown: HashSet<String>,
     /// Words that may be back though they were sent or deleted: a text of the drafts file,
     /// which the app reads only later, has them; or only a part of a stored draft was deleted,
     /// and nobody but the file knows.
@@ -251,8 +246,9 @@ impl World {
             quick: dice.one_in(2),
             field,
             waiting: (ends != Ends::WithNothing).then_some(Dice(!seed)),
-            devices: matches!(ends, Ends::OnNewDevices | Ends::CutShort)
+            devices: (!matches!(ends, Ends::WithNothing | Ends::WhatWaits))
                 .then_some(Dice(seed.rotate_left(32))),
+            slow: (ends == Ends::WithASlowFolder).then_some(Dice(seed.rotate_left(48))),
             cuts: (ends == Ends::CutShort).then_some(Dice(!seed.rotate_left(16))),
             misses: false,
             asides: Vec::new(),
@@ -280,16 +276,12 @@ impl World {
             listed: Vec::new(),
             file: None,
             change: None,
-            reading: None,
-            read: None,
             words: BTreeMap::new(),
             in_view: HashSet::new(),
             changed: HashMap::new(),
             may_double: HashSet::new(),
-            in_file: HashSet::new(),
             unsaid: HashSet::new(),
             brought: HashSet::new(),
-            below_unknown: HashSet::new(),
             may_return: HashSet::new(),
             twice: HashSet::new(),
             out: HashMap::new(),
@@ -378,8 +370,6 @@ impl World {
         loop {
             self.turn();
             self.change_file();
-            self.read_file();
-            self.file_is_read();
             let told = self.on_the_way.pop();
             let quiet = told.is_none();
             told.into_iter().for_each(|event| self.hear_a_draft(event));
@@ -534,7 +524,7 @@ impl World {
     fn how_it_ends(&self) -> String {
         let store: BTreeMap<_, _> = self.store.iter().collect();
         let fates: BTreeMap<_, _> = self.words.iter().collect();
-        let others = [&self.waiting, &self.devices, &self.cuts];
+        let others = [&self.waiting, &self.devices, &self.cuts, &self.slow];
         let others = others.map(|dice| dice.as_ref().map(|dice| dice.0));
         format!("{} {others:?} {store:?} {fates:?}", self.dice.0)
     }
@@ -552,17 +542,12 @@ impl World {
         } else if self.session && self.dice.one_in(2) {
             self.user();
         } else {
-            let file_first = self.from_both && (self.reading.is_some() || self.read.is_some());
-            let step = match self.dice.below(42) {
-                step @ 24..28 if file_first => step + 4,
-                step => step,
-            };
+            let step = self.dice.below(42);
             let said = match step {
                 0..12 => "the worker works",
                 12..24 => "the app hears",
                 24..28 => "a stored draft arrives",
-                28..30 => "the file is read",
-                30..32 => "what was read arrives",
+                28..32 => "the file is read, if somebody logs in",
                 32 => "the file is changed",
                 33 => "a room is listed",
                 34 => "the store is full, or not any more",
@@ -588,9 +573,7 @@ impl World {
                 24..28 => {
                     self.hear_of_a_draft();
                 }
-                28..32 if self.misses && !self.waiting_rolls(6) => {}
-                28..30 => self.read_file(),
-                30..32 => self.file_is_read(),
+                28..32 => self.the_file_comes_first(),
                 32 => self.change_file(),
                 33 => {
                     if self.up && self.session && self.listed.len() < ROOMS.len() {
@@ -756,11 +739,18 @@ fn a_draft_survives_a_start_that_is_cut_short() {
     go_through((0..ORDERS).map(u64::from), &[Ends::CutShort]);
 }
 
+/// Nor is one because the drafts file could not be read in time as the app started, and is there
+/// later: what the user has sent, deleted or changed since does not come back with it.
+#[test]
+fn a_draft_survives_a_drafts_file_that_is_read_late() {
+    go_through((0..ORDERS).map(u64::from), &[Ends::WithASlowFolder]);
+}
+
 /// Each number stands for one order. Else one that fails here may go through at the next run, and
 /// nobody finds out why.
 #[test]
 fn an_order_is_the_same_at_each_run() {
-    for ends in [Ends::WhatWaits, Ends::CutShort] {
+    for ends in [Ends::WhatWaits, Ends::CutShort, Ends::WithASlowFolder] {
         for (seed, field) in (0..ORDERS).flat_map(|seed| [(seed, false), (seed, true)]) {
             let [one, other] = [(), ()].map(|()| {
                 let mut world = World::new(u64::from(seed), false, field, ends);
@@ -774,7 +764,7 @@ fn an_order_is_the_same_at_each_run() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 135] = [
+const FAILED_ONCE: [u64; 180] = [
     77,
     109,
     200,
@@ -910,6 +900,51 @@ const FAILED_ONCE: [u64; 135] = [
     13000013564,
     13000065183,
     13000066325,
+    13000082445,
+    13000000981,
+    13000005803,
+    13000010072,
+    13000018970,
+    13000049807,
+    13000060377,
+    13000063204,
+    13000064448,
+    13000084293,
+    13000093335,
+    17000099278,
+    7000003983,
+    7000039795,
+    17000016540,
+    19000007638,
+    19000007617,
+    19000005875,
+    19000008007,
+    19000004160,
+    19000012129,
+    19000003007,
+    19000018283,
+    19000004915,
+    19000013255,
+    19000006125,
+    19000015667,
+    11000080712,
+    11000083221,
+    11000084140,
+    11000099879,
+    13000005893,
+    13000039241,
+    13000043752,
+    13000081533,
+    13000095955,
+    13000097195,
+    17000015149,
+    17000016204,
+    17000054156,
+    19000054450,
+    19000082089,
+    19000091489,
+    7000010977,
+    7000066418,
 ];
 
 #[test]
@@ -919,6 +954,7 @@ fn a_draft_survives_the_orders_that_lost_one_before() {
         Ends::WhatWaits,
         Ends::OnNewDevices,
         Ends::CutShort,
+        Ends::WithASlowFolder,
     ];
     go_through(FAILED_ONCE.into_iter(), &ends);
 }

@@ -18,14 +18,17 @@ pub(super) const MATRIX_BATCH: BatchLimits = BatchLimits {
     taken: 64,
     given: 64,
     time: Duration::from_millis(4),
-    // What the terminal is to let go of when a session ends the app asks of it, after it has
-    // heard of the end.
-    sessions_alone: false,
+    // A login waits until the drafts that an earlier run has left are read
+    // ([`WorkerLoopState::may_hear`]). What the terminal is to let go of when a session ends the
+    // app asks of it, after it has heard of the end.
+    alone: |event| matches!(event, MatrixEvent::LoggedIn { .. }),
 };
 
 /// Gives the app the worker's news in one go, as much as `limits` allow: `first`, what waits
-/// in `held`, and what is ready in the channel. If the worker has stopped, how: the shell then
-/// runs its bounded restart, or says that matrix-rat must be started again.
+/// in `held`, and what is ready in the channel. A login that is to wait for the drafts file
+/// stays in `held`, and all that comes after it ([`WorkerLoopState::may_hear`]). If the worker has
+/// stopped, how: the shell then runs its bounded restart, or says that matrix-rat must be started
+/// again.
 pub(super) fn drain_matrix_events(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
@@ -33,6 +36,10 @@ pub(super) fn drain_matrix_events(
     app: &mut App,
     limits: BatchLimits,
 ) -> Option<WorkerStop> {
+    if app.drafts_file_before(&first).is_some() {
+        held.put_back(first);
+        return None;
+    }
     // Made here, so that what the channel takes counts too.
     let mut batch = EventBatch::begin(limits, |event| {
         app.on_matrix(event);
@@ -118,6 +125,13 @@ pub(super) struct WorkerLoopState {
 }
 
 impl WorkerLoopState {
+    /// Whether the app may hear the worker's next news now: not of a login whose drafts file is
+    /// not read yet (`drafts_file.rs`).
+    pub(super) fn may_hear(&self, app: &App) -> bool {
+        let next = self.held.peek();
+        self.alive && next.is_none_or(|next| app.drafts_file_before(next).is_none())
+    }
+
     pub(super) fn on_crash(&mut self, paths: &Paths, app: &mut App, now: Instant) {
         let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
         if self

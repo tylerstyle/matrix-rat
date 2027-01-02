@@ -93,7 +93,6 @@ impl World {
         let ours = words_of(held.unwrap_or_default()).filter(|word| !above.contains(word));
         let ours: Vec<String> = ours.map(str::to_owned).collect();
         self.may_return.extend(ours.iter().cloned());
-        self.below_unknown.extend(ours.iter().cloned());
         self.may_double.extend(ours);
     }
 
@@ -259,14 +258,7 @@ impl World {
         // (The worker's answer comes before any login. Later it is no other.)
         let late = self.waiting_rolls(2);
         while !late && self.hear_next() {}
-        // (Nobody reads the drafts file for the first one any more, if that was not done yet, nor
-        // tells it what became of a draft it has.)
-        if !self.app.offline_drafts.is_file_applied_for(ME) {
-            let drafts = self.file.iter().flat_map(|file| &file.drafts);
-            let words = drafts.flat_map(|draft| words_of(&draft.text));
-            let gone = words.filter(|word| self.words[*word].1 != Fate::Written);
-            self.may_return.extend(gone.map(str::to_owned));
-        }
+        self.file_is_read_for(BOB);
         self.told(MatrixEvent::LoggedIn {
             user_id: BOB.to_owned(),
         });
@@ -322,13 +314,6 @@ impl World {
         });
         let mut last = last.unwrap_or_default();
         last.sort_by_cached_key(|draft| (draft.room_id.clone(), draft.thread.clone()));
-        self.in_file.clear();
-        if !self.app.offline_drafts.is_file_applied_for(ME) {
-            let files = self.file.iter().chain(&self.change);
-            let drafts = files.flat_map(|file| &file.drafts);
-            let words = drafts.flat_map(|draft| words_of(&draft.text));
-            self.in_file = words.map(str::to_owned).collect();
-        }
         if new_store && self.waiting.is_none() {
             return;
         }
@@ -347,7 +332,7 @@ impl World {
             (true, Some(aside)) => (&mut aside.store, &mut aside.list),
             _ => (&mut self.store, &mut self.list),
         };
-        let mut texts = Vec::new();
+        let (mut texts, mut went_below) = (Vec::new(), Vec::new());
         let mut now = list.clone();
         for draft in last {
             let scope = (draft.room_id.clone(), draft.thread.clone());
@@ -359,6 +344,10 @@ impl World {
                 true => now.remove(&scope),
                 false => now.insert(scope.clone()),
             };
+            if below {
+                let first = first.unwrap_or(&there).clone();
+                went_below.push((first, told.clone()));
+            }
             texts.push((scope, told, text, below));
         }
         let listed = now == *list || !list_fails;
@@ -394,6 +383,9 @@ impl World {
         }
         for (there, told) in not_said {
             self.is_kept_unsaid(&there, &told);
+        }
+        for (first, told) in went_below {
+            self.goes_on_below(&first, &told);
         }
         self.steps.push(format!("  the store has: {confirmed:?}"));
         if !confirmed.is_empty() {
