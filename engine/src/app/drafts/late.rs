@@ -37,9 +37,9 @@ pub(super) const OLD: &str = "the old draft";
 pub(super) struct Store {
     pub(super) held: HashMap<Scope, String>,
     /// What it held for a conversation before anything was written there in this session.
-    first: HashMap<Scope, String>,
+    pub(super) first: HashMap<Scope, String>,
     /// It takes nothing (a full disk).
-    full: bool,
+    pub(super) full: bool,
 }
 
 impl Store {
@@ -288,7 +288,7 @@ impl Run {
     }
 
     /// The browser's text field has `text` now, with the caret at its end.
-    fn field(&mut self, text: &str) {
+    pub(super) fn field(&mut self, text: &str) {
         self.app.on_event(InputEvent::Edit {
             text: text.to_owned(),
             cursor: text.len(),
@@ -423,7 +423,7 @@ impl Run {
     }
 
     /// The session has to be confirmed with the password, and is.
-    fn must_log_in_again(&mut self) {
+    pub(super) fn must_log_in_again(&mut self) {
         self.app.on_matrix(MatrixEvent::NeedReauth {
             target: ReauthTarget {
                 homeserver: "https://example.org".into(),

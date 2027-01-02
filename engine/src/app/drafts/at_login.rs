@@ -29,29 +29,36 @@ impl App {
     }
 
     /// `pending-drafts.json` was read for `user_id`, of whose login the app hears next. `None`: it
-    /// did not answer in time. Such a file, and one of a later version, is left as it is, unless a
-    /// quit can read it ([`Self::drafts_file_was_read_at_quit`]).
+    /// did not answer in time (`slow_file.rs`). Such a file, and one of a later version, is left as
+    /// it is.
     #[cfg(not(target_family = "wasm"))]
     pub fn drafts_file_was_read(&mut self, user_id: &str, loaded: Option<PendingDraftsLoad>) {
+        let is_logged_out = self.explicit_logout;
         let file = &mut self.offline_drafts;
         file.file_read_for = Some(user_id.to_owned());
-        let is_late = loaded.is_none();
         match loaded {
-            Some(PendingDraftsLoad::Ready(drafts)) => {
+            // (They have logged out since, and it goes.)
+            Some(PendingDraftsLoad::Ready(drafts)) if !is_logged_out => {
                 file.clear_file_locked();
                 file.unmerged_file = Some((user_id.to_owned(), drafts));
             }
             Some(
-                PendingDraftsLoad::Missing
+                PendingDraftsLoad::Ready(_)
+                | PendingDraftsLoad::Missing
                 | PendingDraftsLoad::OtherOwner
                 | PendingDraftsLoad::DamagedSetAside,
             ) => {
                 file.clear_file_locked();
+                file.file_is_not_late_for(user_id);
                 file.no_file_due();
             }
-            Some(PendingDraftsLoad::Locked) | None => {
+            Some(PendingDraftsLoad::Locked) => {
                 file.mark_file_locked();
-                file.file_is_late = is_late;
+                file.file_is_not_late_for(user_id);
+                file.file_due_for(user_id);
+            }
+            None => {
+                file.file_is_late_for(user_id);
                 file.file_due_for(user_id);
             }
         }

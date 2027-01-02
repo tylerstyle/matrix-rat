@@ -195,6 +195,7 @@ impl World {
     /// What the user finds in each conversation at a start in which all goes well.
     fn found_at_a_calm_start(&mut self) -> Vec<(Scope, String)> {
         self.steps.push("quit, and a calm start".to_owned());
+        self.slow = None;
         self.quit(true);
         self.settle();
         self.notice(true);

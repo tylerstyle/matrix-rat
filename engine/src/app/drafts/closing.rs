@@ -60,6 +60,10 @@ impl App {
         let owner = quit_owner.or_else(|| read.as_ref().map(|(owner, _)| owner.clone()))?;
         let read = read.filter(|(file_owner, _)| *file_owner == owner);
         let was_read = read.is_some();
+        if !was_read && self.offline_drafts.is_file_late_for(&owner) {
+            tracing::warn!("skipping pending offline drafts write because the file did not answer");
+            return None;
+        }
         // (What waits for its room to be listed stays: the store may refuse it as the app
         // closes.)
         let bucket = self.offline_drafts.by_owner.get_mut(&owner);
@@ -78,7 +82,9 @@ impl App {
         }
         // The file as read but not merged: what it holds goes above what this run wrote, as
         // where it is merged.
-        if let Some((_, file_drafts)) = read {
+        if let Some((_, mut file_drafts)) = read {
+            self.offline_drafts
+                .without_what_was_told(&owner, &mut file_drafts);
             for draft in file_drafts {
                 let PendingDraft {
                     room_id,
@@ -127,15 +133,14 @@ impl App {
 
     /// The account whose `pending-drafts.json` a quit would write over unread, or leave with
     /// drafts that the next start would take for newer than those this run has stored: its
-    /// file was neither merged in this run nor read and kept (`unmerged_file`). The terminal
+    /// file was neither merged in this run nor read and kept (`unmerged_file`). One that was
+    /// late is left to the next start if this run has stored nothing (`slow_file.rs`). The terminal
     /// shell reads the file first and hands it over
     /// ([`Self::drafts_file_was_read_at_quit`]), so that a quit never loses what an earlier
     /// run left there, nor what this one wrote.
     #[cfg(not(target_family = "wasm"))]
     pub fn pending_drafts_to_read_before_quit(&mut self) -> Option<String> {
-        let file = &self.offline_drafts;
-        let is_left_alone = file.file_locked && !file.file_is_late;
-        if self.is_demo() || self.explicit_logout || is_left_alone {
+        if self.is_demo() || self.explicit_logout || self.offline_drafts.file_locked {
             return None;
         }
         // Read while there was no worker, which is back: it goes to the store.
@@ -147,7 +152,7 @@ impl App {
         }
         self.snapshot_open_draft_for_quit();
         let quit_owner = self.offline_drafts.quit_owner(self.user_id.as_deref());
-        let owner = quit_owner.or_else(|| self.offline_drafts.file_due.clone())?;
+        let owner = quit_owner.or_else(|| self.offline_drafts.due_at_quit().cloned())?;
         let held = self
             .offline_drafts
             .unmerged_file
@@ -171,8 +176,12 @@ impl App {
                 PendingDraftsLoad::Missing
                 | PendingDraftsLoad::OtherOwner
                 | PendingDraftsLoad::DamagedSetAside,
-            ) => self.offline_drafts.clear_file_locked(),
-            Some(PendingDraftsLoad::Locked) | None => self.offline_drafts.mark_file_locked(),
+            ) => {
+                self.offline_drafts.clear_file_locked();
+                self.offline_drafts.file_is_not_late_for(owner);
+            }
+            Some(PendingDraftsLoad::Locked) => self.offline_drafts.mark_file_locked(),
+            None => self.offline_drafts.file_is_late_for(owner),
         }
     }
 

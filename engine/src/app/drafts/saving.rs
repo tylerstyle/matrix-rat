@@ -222,6 +222,7 @@ impl App {
         self.drafts.unsaved.remove(&scope);
         let owner = self.user_id.as_deref();
         self.offline_drafts.remove_scope_for(owner, &scope);
+        self.offline_drafts.stores_without_file(owner);
         let draft = OfflineDraft {
             text: text.clone(),
             below_stored: !self.drafts.told.contains(&scope),

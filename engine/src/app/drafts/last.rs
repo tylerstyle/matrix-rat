@@ -136,6 +136,7 @@ impl App {
                 (scope, draft.text.clone())
             });
             self.offline_drafts.given = Some((owner.clone(), given.collect()));
+            self.offline_drafts.stores_without_file(Some(owner));
             matrix.send(MatrixCmd::KeepDrafts {
                 user_id: owner.clone(),
                 drafts,

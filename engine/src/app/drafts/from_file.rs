@@ -24,7 +24,7 @@ impl App {
     pub fn restore_and_flush_pending_drafts(
         &mut self,
         user_id: &str,
-        drafts: Vec<PendingDraft>,
+        mut drafts: Vec<PendingDraft>,
     ) -> bool {
         if self.is_demo() || user_id.is_empty() || self.offline_drafts.is_file_applied_for(user_id)
         {
@@ -45,12 +45,14 @@ impl App {
         // one: of the first alone a later start could not tell that it is newer than the file.
         self.show_offline_drafts(user_id);
         let in_file = drafts.len();
-        // It speaks of a store that is gone: a run that is killed before the new one has these
-        // must not leave it so to the next.
-        let outdated = drafts.iter().any(|draft| {
-            let scope = (draft.room_id.clone(), draft.thread.clone());
-            !draft.below_stored && self.offline_drafts.may_have_its_own(&scope)
-        });
+        let kept = &mut self.offline_drafts;
+        // It speaks of a store that is gone, or of drafts that have changed since: a run that is
+        // killed before the store has these must not leave it so to the next.
+        let outdated = kept.without_what_was_told(user_id, &mut drafts)
+            || drafts.iter().any(|draft| {
+                let scope = (draft.room_id.clone(), draft.thread.clone());
+                !draft.below_stored && kept.may_have_its_own(&scope)
+            });
         for draft in drafts {
             if !draft.room_id.is_empty() {
                 let scope = (draft.room_id, draft.thread);

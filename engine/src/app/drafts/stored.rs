@@ -193,6 +193,8 @@ impl App {
         if !self.drafts.told.insert(scope.clone()) {
             return;
         }
+        let owner = self.user_id.as_deref();
+        self.offline_drafts.told_without_file(owner, &scope, &text);
         // (A tick, which may bring it, draws nothing by itself.)
         self.dirty = true;
         // What was written since the conversation was opened went below it into the store.

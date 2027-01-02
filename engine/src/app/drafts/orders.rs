@@ -3,7 +3,7 @@
 //! one of its own, so that it can be told what became of it.
 //!
 //! What is not in it: a logout, a room that is left (its drafts go with it), files that are
-//! attached, a drafts file that cannot be read, and what a page of the browser leaves to the next
+//! attached, a drafts file of a later version, and what a page of the browser leaves to the next
 //! one. Another account writes one draft, and is seen to have nothing of all this.
 //!
 //! | File | Holds |
@@ -102,6 +102,8 @@ enum Ends {
     OnNewDevices,
     /// So it is, and see [`World::cuts`].
     CutShort,
+    /// As on new devices, and see [`World::slow`].
+    WithASlowFolder,
 }
 
 struct World {
@@ -123,6 +125,9 @@ struct World {
     /// another page takes that over. Reads of the store fail, and old stores are gone. With dice
     /// of their own, too.
     cuts: Option<Dice>,
+    /// The folder of the drafts file may not answer in time: as somebody logs in, and there at the
+    /// next login or as the app closes, or not even then. With dice of their own, too.
+    slow: Option<Dice>,
     /// The user misses what waited, and sessions end for good more often.
     misses: bool,
     /// The stores of the sessions that ended for good, the oldest first.
@@ -241,8 +246,9 @@ impl World {
             quick: dice.one_in(2),
             field,
             waiting: (ends != Ends::WithNothing).then_some(Dice(!seed)),
-            devices: matches!(ends, Ends::OnNewDevices | Ends::CutShort)
+            devices: (!matches!(ends, Ends::WithNothing | Ends::WhatWaits))
                 .then_some(Dice(seed.rotate_left(32))),
+            slow: (ends == Ends::WithASlowFolder).then_some(Dice(seed.rotate_left(48))),
             cuts: (ends == Ends::CutShort).then_some(Dice(!seed.rotate_left(16))),
             misses: false,
             asides: Vec::new(),
@@ -518,7 +524,7 @@ impl World {
     fn how_it_ends(&self) -> String {
         let store: BTreeMap<_, _> = self.store.iter().collect();
         let fates: BTreeMap<_, _> = self.words.iter().collect();
-        let others = [&self.waiting, &self.devices, &self.cuts];
+        let others = [&self.waiting, &self.devices, &self.cuts, &self.slow];
         let others = others.map(|dice| dice.as_ref().map(|dice| dice.0));
         format!("{} {others:?} {store:?} {fates:?}", self.dice.0)
     }
@@ -733,11 +739,18 @@ fn a_draft_survives_a_start_that_is_cut_short() {
     go_through((0..ORDERS).map(u64::from), &[Ends::CutShort]);
 }
 
+/// Nor is one because the drafts file could not be read in time as the app started, and is there
+/// later: what the user has sent, deleted or changed since does not come back with it.
+#[test]
+fn a_draft_survives_a_drafts_file_that_is_read_late() {
+    go_through((0..ORDERS).map(u64::from), &[Ends::WithASlowFolder]);
+}
+
 /// Each number stands for one order. Else one that fails here may go through at the next run, and
 /// nobody finds out why.
 #[test]
 fn an_order_is_the_same_at_each_run() {
-    for ends in [Ends::WhatWaits, Ends::CutShort] {
+    for ends in [Ends::WhatWaits, Ends::CutShort, Ends::WithASlowFolder] {
         for (seed, field) in (0..ORDERS).flat_map(|seed| [(seed, false), (seed, true)]) {
             let [one, other] = [(), ()].map(|()| {
                 let mut world = World::new(u64::from(seed), false, field, ends);
@@ -751,7 +764,7 @@ fn an_order_is_the_same_at_each_run() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 151] = [
+const FAILED_ONCE: [u64; 162] = [
     77,
     109,
     200,
@@ -903,6 +916,17 @@ const FAILED_ONCE: [u64; 151] = [
     7000039795,
     17000016540,
     19000007638,
+    19000007617,
+    19000005875,
+    19000008007,
+    19000004160,
+    19000012129,
+    19000003007,
+    19000018283,
+    19000004915,
+    19000013255,
+    19000006125,
+    19000015667,
 ];
 
 #[test]
@@ -912,6 +936,7 @@ fn a_draft_survives_the_orders_that_lost_one_before() {
         Ends::WhatWaits,
         Ends::OnNewDevices,
         Ends::CutShort,
+        Ends::WithASlowFolder,
     ];
     go_through(FAILED_ONCE.into_iter(), &ends);
 }

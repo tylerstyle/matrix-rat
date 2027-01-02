@@ -30,9 +30,10 @@
 //! The terminal app writes what is still not stored as it closes into `pending-drafts.json`:
 //! `closing.rs` decides what, `file.rs` writes and reads it (with `limits.rs` and `accounts.rs`),
 //! and `from_file.rs` puts it back at the next start, as the app hears who is logged in, and not
-//! later: `at_login.rs`. A page of the browser leaves the same in the browser's storage, by the
-//! same functions: `reload.rs`. The worker's side of all this is in
-//! `matrix/drafts.rs`; how the files work together is tested in `late.rs` and `orders.rs`.
+//! later: `at_login.rs`, or `slow_file.rs` if its folder does not answer. A page of the browser
+//! leaves the same in the browser's storage, by the same functions: `reload.rs`. The worker's side
+//! of all this is in `matrix/drafts.rs`; how the files work together is tested in `late.rs` and
+//! `orders.rs`.
 
 #[cfg(not(target_family = "wasm"))]
 mod accounts;
@@ -51,6 +52,7 @@ mod offline;
 mod reload;
 mod saving;
 mod sends;
+mod slow_file;
 mod stored;
 mod unseen;
 
