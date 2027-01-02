@@ -562,6 +562,7 @@ type Moved = (
 /// `news` has just come into a chat with these messages and has moved `is` to where `was` stood until
 /// then: the chat, and that place.
 fn just_moved(
+    clock: &GivenClock,
     messages: &[Message],
     news: &Message,
     (was, is): (HitId, HitId),
@@ -569,6 +570,8 @@ fn just_moved(
     let after = [messages, std::slice::from_ref(news)].concat();
     let at = Seat::in_chat(after.clone()).down(is).at;
     let mut seat = Seat::in_chat(messages.to_vec());
+    // (The chat itself has come to this place only now.)
+    clock.pass(JUST_MOVED);
     assert_eq!(seat.app.hits.at(at.0, at.1), Some(was));
     seat.messages(after);
     seat.draw();
@@ -640,7 +643,7 @@ fn a_tap_gives_no_vote_to_what_has_just_come_to_its_place() {
                 finger.touched = finger.touched.filter(|_| by_finger);
                 finger
             };
-            let (mut seat, at) = just_moved(&messages, &news, places);
+            let (mut seat, at) = just_moved(&clock, &messages, &news, places);
             let finger = touch(&seat, at);
             assert!(!seat.app.is_tap_meant(at, finger.touched.as_ref()));
             seat.tap(&finger);
@@ -659,9 +662,10 @@ fn a_tap_gives_no_vote_to_what_has_just_come_to_its_place() {
 /// A link says nothing in the user's name, and opens at once.
 #[test]
 fn a_link_that_has_just_come_to_its_place_opens() {
-    let _clock = GivenClock::start();
+    let clock = GivenClock::start();
     let linked = |id: &str| said(id, &format!("https://example.org/{id}"));
     let (mut seat, at) = just_moved(
+        &clock,
         &["1", "2"].map(linked),
         &linked("3"),
         (HitId::Link(0, 0), HitId::Link(1, 0)),
@@ -675,14 +679,14 @@ fn a_link_that_has_just_come_to_its_place_opens() {
 /// every other message.
 #[test]
 fn a_touch_on_what_has_just_come_there_is_told_only_as_a_tap_on_its_message() {
-    let _clock = GivenClock::start();
+    let clock = GivenClock::start();
     let reacted = Message {
         reactions: vec![reaction("👍")],
         ..said("1", "words")
     };
     let news = more("1", "2");
     let places = (HitId::Message(0), HitId::Reaction(0, 0));
-    let begin = || just_moved(std::slice::from_ref(&reacted), &news, places);
+    let begin = || just_moved(&clock, std::slice::from_ref(&reacted), &news, places);
 
     let (mut seat, at) = begin();
     seat.click(&seat.down_at(at), MouseButton::Right);
