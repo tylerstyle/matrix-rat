@@ -8,7 +8,8 @@ import { evalInWorker, send } from "./driver/devtools.mjs";
 import { expectedFailures } from "./driver/network.mjs";
 import { Page } from "./driver/page.mjs";
 import {
-  afterStart, askLogOut, isSyncedScreen, KEPT, logInOn, logOut, settingsWords, startAgain,
+  afterStart, askLogOut, isSyncedScreen, KEPT, logInOn, logOut, putAwayOffers, settingsWords,
+  startAgain,
 } from "./driver/login.mjs";
 import { ask, createRoom, ENCRYPTED, newestEvents, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer, newAccount } from "./driver/accounts.mjs";
@@ -88,6 +89,9 @@ export async function oauth() {
   const synced = (t) => isSyncedScreen(t, false);
   ok("oauth: the session syncs", await page.waitFor(synced, "the OAuth session's sync", 60000));
   await page.screenshot("13-oauth-synced.png");
+  // The account is new to encryption: the app offers to set up recovery, over everything else.
+  const { offer, free } = await putAwayOffers(page);
+  ok("oauth: recovery is offered after this login as well, and put away", offer === "Set up recovery" && free);
   const read = `(() => { let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
     return r; })()`;
   const record = await page.eval(read);
