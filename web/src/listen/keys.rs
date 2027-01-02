@@ -189,6 +189,8 @@ fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if shell.stopped() {
         return;
     }
+    // (The browser's menu pastes without a key.)
+    shell.cancel_glide();
     // Files and pictures first: copying a file in a desktop file manager can also put its
     // name or path in `text/plain`, which must not be pasted alongside the file.
     if files_dom::paste_files(shell, event) {

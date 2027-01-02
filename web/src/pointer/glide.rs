@@ -1,4 +1,7 @@
-//! What was swiped quickly goes on by itself and becomes slower until it stops ([`ScrollGlide`]).
+//! What was swiped quickly goes on by itself and becomes slower until it stops ([`ScrollGlide`]), or
+//! until the user does the next thing: a finger comes down, a key, or text that comes without one. Each
+//! of those ends it as it comes in (`Shell::cancel_glide`), before the app hears of it: what that brings
+//! into sight would go with the glide again.
 //! How quick the finger was as it left the screen is worked out in `touch.rs`.
 
 use super::{FLOAT_EPS, MAX_SCROLL_STEPS};

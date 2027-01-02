@@ -170,6 +170,8 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
     if shell.stopped() {
         return;
     }
+    // (A word that is dictated, swiped or picked comes without a key.)
+    shell.cancel_glide();
     if shell.field().is_desktop() {
         let field = shell.field();
         if !field
