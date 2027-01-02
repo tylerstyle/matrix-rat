@@ -81,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     let state = &app.verify;
     let (title, footer, rows) = match popup_state.kind {
         PopupKind::SetUp => set_up_body(state, popup_state),
-        PopupKind::Status => status_body(state),
+        PopupKind::Status => status_body(state, app.connection_lost()),
         PopupKind::KeysMissing => keys_missing_body(state, popup_state.buttons(state)),
         PopupKind::Replaced => replaced_body(popup_state.buttons(state)),
         // The titles of the windows they take the place of.
@@ -240,7 +240,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     }
 }
 
-fn status_body(state: &VerifyState) -> (String, &'static str, Vec<Row>) {
+/// `unreached`: nothing reaches the server now.
+fn status_body(state: &VerifyState, unreached: bool) -> (String, &'static str, Vec<Row>) {
     let security = state.security.unwrap_or_default();
     let mut rows: Vec<Row> = describe(&security)
         .into_iter()
@@ -253,13 +254,15 @@ fn status_body(state: &VerifyState) -> (String, &'static str, Vec<Row>) {
         return ("Encryption".to_owned(), "Enter or Esc close", rows);
     }
     if still_checking(&security) {
-        rows.push(Row::Blank);
-        rows.push(Row::Text(
+        let why = if unreached {
+            "The server could not be reached, so how your encryption stands is not known. \
+             matrix-rat asks again by itself."
+        } else {
             "Your server has not said yet how your encryption stands. matrix-rat asks again by \
              itself."
-                .to_owned(),
-            Role::Muted,
-        ));
+        };
+        rows.push(Row::Blank);
+        rows.push(Row::Text(why.to_owned(), Role::Muted));
     }
     if stuck(&security) {
         rows.push(Row::Blank);

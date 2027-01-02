@@ -417,6 +417,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let blank = asked.as_ref().map_or(0, |(stay, _)| stay.blank);
     let joined = info.selected_child().map(|child| app.child_joined(child));
     let (hint_text, hint_role) = status_text(info, prompt.as_deref(), current, joined, app.key_bar);
+    let hint_text = app.or_unreached(hint_text);
     let max_status_rows = if has_status {
         height
             .saturating_sub(prompt_rows + 2)

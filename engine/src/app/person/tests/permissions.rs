@@ -236,7 +236,7 @@ fn user_info_waits_for_the_permissions_and_looks_again() {
         assert!(!may.iter().any(|row| offered(&seat, row)));
         assert!(offered(&seat, &ignore));
         assert!(seat.text().contains("have not"), "{}", seat.text());
-        assert!(seat.text().contains("in a moment."), "{}", seat.text());
+        assert!(seat.text().contains("Try again"), "{}", seat.text());
         // Not for another room, nor for news without them.
         for event in [power("!other:example.org", true), power(ROOM, false)] {
             seat.app.on_matrix(event);
@@ -245,7 +245,7 @@ fn user_info_waits_for_the_permissions_and_looks_again() {
         seat.app.on_matrix(power(ROOM, true));
         seat.profile(&bob(0));
         assert!(may.iter().all(|row| offered(&seat, row)));
-        assert!(!seat.text().contains("in a moment."), "{}", seat.text());
+        assert!(!seat.text().contains("Try again"), "{}", seat.text());
         // They are known now.
         seat.app.on_matrix(power(ROOM, true));
         assert!(seat.sent().is_empty());

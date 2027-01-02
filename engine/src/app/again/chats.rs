@@ -439,9 +439,7 @@ fn withdraw_at_the_preview_of_a_room_that_is_not_in_the_list_yet_joins_nothing()
         let sent = screen.sent();
         assert!(sent.is_empty(), "{sent:?}");
         assert!(
-            screen
-                .find("Your join request is not in the room")
-                .is_some(),
+            screen.find("Your join request is not here yet").is_some(),
             "{}",
             screen.text()
         );

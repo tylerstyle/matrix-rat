@@ -15,8 +15,8 @@ use crate::app::App;
 use crate::catching::{CatchForm, CatchStep, catch_label, catch_lines};
 use crate::devices::{
     BROWSER_KEYS_UNAVAILABLE, Click, ExportForm, ImportForm, KeysPopup, KeysStage, SessionStage,
-    SessionsPopup, Tone, backup_lines, label, last_seen, no_recovery_key_reason, session_lines,
-    status_buttons, trust_here, trust_text, trust_tone, wants_recovery_key,
+    SessionsPopup, Tone, backup_lines, label, last_seen, session_lines, status_buttons, trust_here,
+    trust_text, trust_tone, wants_recovery_key,
 };
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
@@ -473,7 +473,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             let note = if checking_export {
                 Some(("Looking for download folder…".to_owned(), Role::Muted))
             } else if order[0] == Click::RecoveryKey && !wants_recovery_key(security) {
-                Some((no_recovery_key_reason(security).to_owned(), Role::Muted))
+                Some((app.no_recovery_key_reason().to_owned(), Role::Muted))
             } else {
                 refusal.map(|r| (r.long().to_owned(), Role::Muted))
             };

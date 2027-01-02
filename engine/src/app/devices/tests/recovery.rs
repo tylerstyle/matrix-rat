@@ -16,10 +16,11 @@ use crate::devices::{Click, KeysStage};
 use crate::input::{InputEvent, KeyCode};
 use crate::matrix::{
     BackupStatus, BackupUpload, DeviceTrust, DevicesCmd, DevicesEvent, Identity, MatrixCmd,
-    MatrixEvent, RecoveryStatus, ServerBackup,
+    MatrixEvent, RecoveryStatus, ServerBackup, SyncStatus,
 };
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
+use crate::platform::Platform;
 use crate::ui;
 use crate::ui::hit::HitId;
 
@@ -373,6 +374,43 @@ fn setting_up_and_a_new_key_are_greyed_with_the_reason() {
         app.palette_context().recovery_set_up_refused,
         Some("status not known yet")
     );
+}
+
+/// As a phone shows it: its notice has one row of some 35 letters.
+#[test]
+fn without_a_connection_that_is_why_nothing_is_known_of_recovery() {
+    let mut phone = Terminal::new(TestBackend::new(41, 23)).unwrap();
+    for (sync, short, long) in [
+        (
+            SyncStatus::Synced,
+            "status not known yet",
+            "Not known yet, try again shortly",
+        ),
+        (
+            SyncStatus::Offline,
+            "the server could not be reached",
+            "The server could not be reached.",
+        ),
+    ] {
+        let (mut app, _, _commands) = connected();
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+        app.verify.security = None;
+        app.on_matrix(MatrixEvent::Sync(sync));
+        let context = app.palette_context();
+        assert_eq!(context.recovery_set_up_refused, Some(short));
+        assert_eq!(context.recovery_reset_refused, Some(short));
+        for click in [Click::SetUpRecovery, Click::ResetRecoveryKey] {
+            app.toast = None;
+            app.perform(Action::Devices(click));
+            find(&screen(&mut app, &mut phone), long);
+        }
+        // The button that is there as long as nothing is known.
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.toast = None;
+        app.devices_click(Click::RecoveryKey);
+        assert!(toast(&app).starts_with(long), "{}", toast(&app));
+    }
 }
 
 #[test]

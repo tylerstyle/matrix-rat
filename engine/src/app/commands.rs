@@ -613,10 +613,12 @@ impl App {
         let room = self.room().ok_or("No room is open")?;
         let row = match typed.command {
             RoomCommand::Topic if !room.power.can_set_topic => {
-                return Err(room.refusal("You are not allowed to change the topic here"));
+                let why = room.refusal("You are not allowed to change the topic here");
+                return Err(self.or_unreached(why));
             }
             RoomCommand::RoomName if !room.power.can_rename => {
-                return Err(room.refusal("You are not allowed to rename this room"));
+                let why = room.refusal("You are not allowed to rename this room");
+                return Err(self.or_unreached(why));
             }
             RoomCommand::Topic => InfoRow::Topic,
             RoomCommand::RoomName => InfoRow::Name,

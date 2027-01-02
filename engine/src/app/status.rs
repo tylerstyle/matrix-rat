@@ -8,6 +8,7 @@ use super::App;
 use super::os_request::OsRequest;
 use crate::matrix::{MatrixCmd, SyncStatus};
 use crate::model::{Message, SendState};
+use crate::not_yet::{UNREACHED, is_not_yet};
 use crate::time::Instant;
 
 pub(super) const TOAST_TIME: Duration = Duration::from_secs(3);
@@ -256,6 +257,17 @@ impl App {
         let there = matches!(self.sync, Some(SyncStatus::Offline))
             && trouble.is_some_and(|trouble| trouble.answered);
         self.sync_is_down() && !there
+    }
+
+    /// Why something cannot be done: `why`, or, where that says only that something has not come
+    /// from the server yet ([`crate::not_yet`]), that nothing reaches the server now.
+    pub(crate) fn or_unreached(&self, why: impl Into<String>) -> String {
+        let why = why.into();
+        if self.connection_lost() && is_not_yet(&why) {
+            UNREACHED.to_owned()
+        } else {
+            why
+        }
     }
 
     /// Whether nothing comes by the sync, for whatever reason.

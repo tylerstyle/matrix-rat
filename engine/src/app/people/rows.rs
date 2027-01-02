@@ -8,6 +8,7 @@ use crate::input::{KeyCode, KeyModifiers};
 use crate::manage::Confirm;
 use crate::matrix::{ManageCmd, MatrixCmd, UserVerifyStatus, VerifyCmd, fallback_localpart};
 use crate::modal::Modal;
+use crate::not_yet::ROOM_NOT_YET;
 use crate::people::{UserAction, UserInfoRow, UserPending};
 use crate::person::PersonStep;
 use crate::text::{is_blank, sanitize_line};
@@ -134,7 +135,7 @@ impl App {
                     return;
                 };
                 let Some(room_idx) = self.rooms.iter().position(|r| r.id == room_id) else {
-                    return self.refuse("That room is not in your room list yet.");
+                    return self.refuse(ROOM_NOT_YET);
                 };
                 self.modal = None;
                 self.show_room(room_idx);

@@ -11,7 +11,8 @@ use super::{
 use crate::action::Action;
 use crate::input::{InputEvent, KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use crate::matrix::{
-    DeviceTrust, Identity, MatrixEvent, RecoveryStatus, Security, SetUpOutcome, VerifyStage,
+    DeviceTrust, Identity, MatrixEvent, RecoveryStatus, Security, SetUpOutcome, SyncStatus,
+    VerifyStage,
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::verify::{Button, PopupKind};
@@ -178,6 +179,12 @@ fn nothing_is_asked_of_other_devices_while_the_status_is_not_known() {
             "Your server has not said yet how your encryption stands. \
              matrix-rat asks again by itself."
         ));
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        assert!(words(&redraw(&mut app, &mut terminal)).contains(
+            "The server could not be reached, so how your encryption stands is not known. \
+             matrix-rat asks again by itself."
+        ));
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
         app.on_matrix(MatrixEvent::Security(unverified()));
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "not verified");

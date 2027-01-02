@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::app::tests::{connected, drain, redraw};
 use crate::app::{App, WorkerState};
 use crate::input::InputEvent;
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, SyncStatus};
 use crate::time::Instant;
 
 /// A note of more than a few words takes longer to read, also in a window where all of it
@@ -181,4 +181,30 @@ fn pause_and_resume_sync_send_commands_only_when_connected_and_logged_in() {
     app.pause_sync();
     app.resume_sync();
     assert!(commands.try_recv().is_err());
+}
+
+/// What has not come from the server yet does not come "in a moment" while nothing reaches it.
+#[test]
+fn without_a_connection_that_is_said_instead_of_what_is_not_known_yet() {
+    use crate::not_yet::UNREACHED;
+    let not_yet = [
+        crate::manage::PERMISSIONS_NOT_YET,
+        crate::manage::PAST_NOT_YET,
+        crate::not_yet::LISTED_NOT_YET,
+        crate::not_yet::ENCRYPTED_NOT_YET,
+        crate::not_yet::REQUEST_NOT_YET,
+        crate::not_yet::ROOM_NOT_YET,
+    ];
+    let (mut app, _, _commands) = connected();
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+    for why in not_yet {
+        assert_eq!(app.or_unreached(why), why);
+    }
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    for why in not_yet {
+        assert_eq!(app.or_unreached(why), UNREACHED, "{why}");
+    }
+    // What is known is the reason all the same.
+    let known = "You do not have permission to pin messages";
+    assert_eq!(app.or_unreached(known), known);
 }

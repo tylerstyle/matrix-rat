@@ -4,9 +4,7 @@
 //! logged out in `app/catching.rs`.
 
 use crate::app::App;
-use crate::devices::{
-    Click, ExportForm, ImportForm, KeysStage, no_recovery_key_reason, wants_recovery_key,
-};
+use crate::devices::{Click, ExportForm, ImportForm, KeysStage, wants_recovery_key};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::modal::{Modal, RecoveryForm};
 use crate::ui::hit::InputTarget;
@@ -27,7 +25,7 @@ impl App {
                 if wants_recovery_key(self.verify.security) {
                     self.open_modal(Modal::Recovery(RecoveryForm::default()));
                 } else {
-                    self.show_toast(no_recovery_key_reason(self.verify.security));
+                    self.show_toast(self.no_recovery_key_reason());
                 }
             }
             (KeysStage::Status, Click::Export | Click::Import)

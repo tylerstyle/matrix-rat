@@ -15,6 +15,8 @@ pub const NOT_THE_KEY: &str = "That is not your recovery key. Nothing was change
 pub enum CatchRefusal {
     /// The server's answer has not come yet, or none came.
     Unknown,
+    /// The same, and nothing reaches the server now.
+    Unreached,
     Unsupported,
     /// The account has no recovery key, which would open it again.
     NotSetUp,
@@ -33,6 +35,7 @@ impl CatchRefusal {
     pub fn short(self) -> &'static str {
         match self {
             Self::Unknown => "status not known yet",
+            Self::Unreached => crate::logsafe::NOT_REACHED,
             Self::Unsupported => "your homeserver does not support it",
             Self::NotSetUp => "set up recovery first",
             Self::NeedsKey => "enter your recovery key first",
@@ -46,9 +49,10 @@ impl CatchRefusal {
     pub fn long(self) -> &'static str {
         match self {
             Self::Unknown => {
-                "Your homeserver has not said whether it catches messages for you. Try again \
-                 in a moment."
+                "Not known yet, try again shortly: your homeserver has not said whether it \
+                 catches messages for you."
             }
+            Self::Unreached => crate::not_yet::UNREACHED,
             Self::Unsupported => {
                 "Your homeserver cannot catch messages while you are logged out: it does not \
                  support dehydrated devices (MSC3814)."
@@ -80,7 +84,7 @@ pub fn catch_refusal(
     match catching {
         Some(Catching::On { .. }) => return None,
         Some(Catching::Unsupported) => return Some(CatchRefusal::Unsupported),
-        None | Some(Catching::Unknown | Catching::Off) => {}
+        None | Some(Catching::Unknown | Catching::Unreached | Catching::Off) => {}
     }
     let Some(security) = security else {
         return Some(CatchRefusal::Unknown);
@@ -97,7 +101,8 @@ pub fn catch_refusal(
     if !security.signing_keys {
         return Some(CatchRefusal::MissingKeys);
     }
-    (catching == Some(Catching::Unknown)).then_some(CatchRefusal::Unknown)
+    matches!(catching, Some(Catching::Unknown | Catching::Unreached))
+        .then_some(CatchRefusal::Unknown)
 }
 
 /// The label of the switch among the popup's buttons.
@@ -105,7 +110,9 @@ pub fn catch_label(catching: Option<Catching>) -> &'static str {
     match catching {
         Some(Catching::On { .. }) => " Catch messages: on… ",
         Some(Catching::Off) => " Catch messages: off… ",
-        None | Some(Catching::Unknown | Catching::Unsupported) => " Catch messages… ",
+        None | Some(Catching::Unknown | Catching::Unreached | Catching::Unsupported) => {
+            " Catch messages… "
+        }
     }
 }
 
@@ -129,7 +136,7 @@ pub fn catch_lines(
         return Vec::new();
     };
     match catching {
-        Catching::Unknown => vec![(
+        Catching::Unknown | Catching::Unreached => vec![(
             Tone::Plain,
             "Could not ask your homeserver whether messages are caught while you are logged \
              out."
@@ -296,9 +303,9 @@ impl CatchForm {
         Self::new(match catching {
             None => CatchStep::Asking,
             Some(on @ Catching::On { .. }) => CatchStep::On(on),
-            Some(Catching::Unknown | Catching::Unsupported | Catching::Off) => {
-                CatchStep::key(false)
-            }
+            Some(
+                Catching::Unknown | Catching::Unreached | Catching::Unsupported | Catching::Off,
+            ) => CatchStep::key(false),
         })
     }
 
@@ -451,7 +458,11 @@ pub fn on_needs(catching: Catching) -> Option<Need> {
         | Catching::On {
             unfinished: true, ..
         } => Some(Need::Again),
-        Catching::On { .. } | Catching::Unknown | Catching::Unsupported | Catching::Off => None,
+        Catching::On { .. }
+        | Catching::Unknown
+        | Catching::Unreached
+        | Catching::Unsupported
+        | Catching::Off => None,
     }
 }
 

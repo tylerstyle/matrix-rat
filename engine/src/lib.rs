@@ -72,6 +72,7 @@ mod menu;
 mod modal;
 mod model;
 mod movie;
+mod not_yet;
 mod notes;
 mod notify;
 #[cfg(test)]
