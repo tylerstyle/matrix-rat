@@ -83,6 +83,16 @@ impl Run {
     }
 }
 
+/// The session fails, and begins anew in the same page. What it was asked for and has not done is
+/// not done any more.
+fn begins_anew(run: &mut Run) {
+    while run.commands.try_recv().is_ok() {}
+    run.store.first.clear();
+    run.app.on_matrix(MatrixEvent::SessionRestarting);
+    run.app
+        .on_matrix(MatrixEvent::LoggedIn { user_id: ME.into() });
+}
+
 /// The user has seen the stored draft and writes on.
 fn writes_on(run: &mut Run, text: &str) {
     run.answer();
@@ -132,6 +142,56 @@ fn a_draft_that_the_store_did_get_as_the_page_went_is_there_once() {
             "the old draft\n\nand more"
         };
         assert_eq!((run.composer(), run.held()), (whole, whole));
+    }
+}
+
+/// The session began anew before the store had told its draft, which has an earlier form of what the
+/// user wrote below it. What they see then is what the next page shows, no more and no less, if the
+/// store takes nothing until then: also if the page goes without a word, and only what it has written
+/// down by then is left (`App::take_what_still_waits`).
+#[test]
+fn what_a_page_shows_after_the_session_began_anew_is_in_the_next_one() {
+    let old = |below: &str| format!("{OLD}\n\n{below}");
+    // What the store had before "v1", what the user makes of that, and what is shown. (It is handed
+    // over once more by then, and nobody can tell any more what it took the place of: so all of it
+    // is shown.)
+    let cases = [
+        ("", "v1 ", "v1 ".to_owned()),
+        (OLD, "v2", old("v1\n\nv2")),
+        (OLD, "", old("v1")),
+    ];
+    for (at, without_a_word) in (0..cases.len()).flat_map(|at| [(at, false), (at, true)]) {
+        let (stored, now, shown) = &cases[at];
+        let case = format!("{stored:?}, {now:?}, {without_a_word}");
+        let mut run = first_page(false);
+        let scope = run.scope.clone();
+        run.store.held.insert(scope.clone(), (*stored).to_owned());
+        run.pause();
+        run.field("v1");
+        run.pause();
+        let held = below_stored(stored, "v1");
+        assert_eq!(run.held(), held, "{case}");
+        run.field(now);
+        run.app.save_idle_draft(Duration::ZERO);
+        begins_anew(&mut run);
+        // (It tells its draft before it takes what it is given once more.)
+        run.app.on_matrix(MatrixEvent::Draft {
+            room_id: scope.0.clone(),
+            thread: None,
+            text: held,
+        });
+        assert_eq!(run.composer(), shown, "{case}");
+        let left = if without_a_word {
+            let kept = run.app.take_what_still_waits().unwrap();
+            let kept = kept.into_iter().next();
+            let store = run.store;
+            Left { kept, store }
+        } else {
+            run.goes()
+        };
+        let mut run = next_page(left, &scope);
+        run.is_done();
+        assert_eq!((run.composer(), run.held()), (&**shown, &**shown), "{case}");
     }
 }
 
@@ -392,6 +452,9 @@ struct Pages {
     /// nobody can tell any more which of it is the store's. So an earlier state of it may stand
     /// above it: no word of it is lost, and that is all that can be said.
     unsure: HashSet<Scope>,
+    /// The session began anew in this page: the store tells its drafts once more, also those that
+    /// the user has seen.
+    anew: bool,
     words: usize,
     steps: Vec<String>,
 }
@@ -428,6 +491,7 @@ impl Pages {
             unsure: HashSet::new(),
             before: right.clone(),
             right,
+            anew: false,
             words: 0,
             steps: Vec::new(),
         }
@@ -596,6 +660,30 @@ impl Pages {
         assert_eq!(self.run.app.attach_scope(), Some(places()[at].clone()));
         self.run.app.perform(Action::Focus(Pane::Composer));
         self.run.app.after_a_pause();
+        if self.anew {
+            self.is_soon_told();
+        }
+        self.is_still_right();
+    }
+
+    /// The session begins anew. Where the store had not told its draft yet, nobody knows any more
+    /// what of it was written in this page.
+    fn begins_anew(&mut self) {
+        for _ in 0..self.dice.below(4) {
+            self.work();
+        }
+        while self.hear() {}
+        let told = &self.run.app.drafts.told;
+        let unseen = places().into_iter().filter(|it| !told.contains(it));
+        self.unsure.extend(unseen);
+        self.queue.clear();
+        self.told.clear();
+        begins_anew(&mut self.run);
+        self.before.clone_from(&self.run.store.held);
+        self.anew = true;
+        if !self.unsure.contains(&self.now().0) {
+            self.is_soon_told();
+        }
         self.is_still_right();
     }
 
@@ -619,6 +707,7 @@ impl Pages {
         self.queue.clear();
         self.events.clear();
         self.told.clear();
+        self.anew = false;
         self.found = kept;
         self.run.log_in();
         self.before.clone_from(&self.run.store.held);
@@ -629,7 +718,7 @@ impl Pages {
     }
 
     fn step(&mut self) {
-        let step = self.dice.below(13);
+        let step = self.dice.below(14);
         let said = match step {
             0..3 => {
                 let is_told = self.dice.one_in(3) || self.is_soon_told();
@@ -662,6 +751,10 @@ impl Pages {
                 let is_told = self.dice.one_in(3) || self.is_soon_told();
                 self.types_on();
                 format!("types on, told: {is_told}")
+            }
+            12 => {
+                self.begins_anew();
+                "the session begins anew".to_owned()
             }
             _ => {
                 self.reload();

@@ -201,7 +201,7 @@ impl App {
         let unseen = without_written(&text, &written);
         let owner = self.user_id.as_deref();
         self.offline_drafts.told_without_file(owner, &scope, unseen);
-        self.offline_drafts.told_above(owner, &scope, &text);
+        self.offline_drafts.told_above(owner, &scope, unseen);
         let open = self.draft_scope().as_ref() == Some(&scope);
         self.drafts
             .stored
