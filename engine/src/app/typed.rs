@@ -387,6 +387,12 @@ impl App {
         true
     }
 
+    /// Whether what was typed last went nowhere ([`App::drops_typed`]).
+    #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
+    pub(super) fn has_dropped(&self) -> bool {
+        self.keys_went.as_ref().is_some_and(|went| went.told)
+    }
+
     /// `input` was done with, `before` was where the keys went until then: where they go now is
     /// where the user put them.
     pub(super) fn note_keys_went(&mut self, input: Input, before: &Place) {

@@ -74,7 +74,6 @@ use crate::people::OwnProfilePopup;
 use crate::platform::Platform;
 use crate::qr_login::Step;
 use crate::recovery::SaveForm;
-use crate::rowguard::JUST_CHANGED;
 use crate::storage::MemStorage;
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::time::given::GivenClock;
@@ -667,6 +666,8 @@ impl<'a> Run<'a> {
                 _ => return self.home(),
             },
         }
+        // (What was typed for the screen before goes nowhere, and is for no field here.)
+        self.away |= away && self.app.has_dropped();
         self.after()
     }
 
@@ -735,11 +736,15 @@ impl<'a> Run<'a> {
         // the button to press again. And "Log out" on the login form does not stay where it is.)
         let open = self.app.modal.is_some();
         let before = self.app.asks_again();
-        for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
-            self.input(mouse(kind, column, row));
-        }
-        let said = self.app.toast.as_ref();
-        let refused = said.is_some_and(|(said, _)| said == JUST_CHANGED);
+        // (The app does nothing with some: with the second one of a double click, with one on the key
+        // bar that has just moved, and with one on a list that has just changed.)
+        let down = mouse(MouseEventKind::Down(button), column, row);
+        let on_the_bar = matches!(target, Some(HitId::KeyBar(_)));
+        let mut refused = on_the_bar && self.app.key_bar_rests()
+            || matches!(&down, InputEvent::Mouse(down) if self.app.is_second_click(down));
+        self.input(down);
+        refused |= self.app.has_refused();
+        self.input(mouse(MouseEventKind::Up(button), column, row));
         self.away &= refused || button == MouseButton::Right || is_on_nothing(target);
         let now = self.app.asks_again();
         if button == MouseButton::Left
@@ -958,10 +963,7 @@ impl<'a> Run<'a> {
     /// `Esc` a few times: whether the main view is there then.
     fn escapes(&mut self) -> Result<bool, Broken> {
         self.say(format_args!("home by Esc"));
-        // Keys from here on: what the event before left out of sight comes back.
         self.asked = None;
-        self.scrolled = false;
-        self.away = false;
         for _ in 0..ESCAPES {
             if self.at_home() || stays_open(&self.app) {
                 return Ok(true);
@@ -971,6 +973,9 @@ impl<'a> Run<'a> {
                 KeyCode::Esc,
                 KeyModifiers::NONE,
             )));
+            // What the event before left out of sight comes back with it, if the app takes it.
+            self.scrolled = false;
+            self.away &= self.app.has_dropped();
             self.app.on_tick();
             self.after()?;
             if self.over {

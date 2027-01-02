@@ -92,6 +92,8 @@ fn demo(open: impl Fn(&mut App)) -> Seat {
     let (_, commands) = MatrixHandle::for_test();
     let mut seat = Seat::before(App::demo(), commands, 80);
     open(&mut seat.app);
+    // (A chat is laid out anew only if something in it has changed.)
+    seat.app.timeline_rev += 1;
     seat.look();
     seat
 }
@@ -405,6 +407,14 @@ const FOR_THE_HIGHLIGHTED: [&str; 4] = [
     "StickerPackGlobal",
 ];
 
+/// What a message can have several of.
+const IN_A_MESSAGE: [&str; 4] = [
+    "Reaction(#, #)",
+    "PollAnswer(#, #)",
+    "Link(#, #)",
+    "CopyCode(#, #)",
+];
+
 /// A row and a button about the same entry are two things to click: the one can come to where the
 /// other was.
 #[test]
@@ -467,8 +477,8 @@ fn a_click_does_nothing_where_another_entry_is_by_now() {
     none(&wrong);
     // What this goes through is not nothing.
     assert!(clicked.len() >= 22, "{clicked:?}");
-    for button in FOR_THE_HIGHLIGHTED {
-        assert!(clicked.contains(button), "{button} was in no window");
+    for kind in FOR_THE_HIGHLIGHTED.into_iter().chain(IN_A_MESSAGE) {
+        assert!(clicked.contains(kind), "{kind} was in no window");
     }
 }
 
