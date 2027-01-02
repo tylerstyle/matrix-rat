@@ -18,7 +18,8 @@
 //! the blocks of code at a message. In a chat where many write that moment would never end, so there
 //! it is as short as a hand on its way is late ([`JUST_MOVED`]), and only holds for what a click says
 //! at once in the user's name: a reaction or an answer, where anything else stood, be it the words of
-//! the same message.
+//! the same message, and whatever has come to where one of them stood. That does no harm, but the user
+//! has missed what they aimed at, and would not know.
 //! The lists whose keys act at once have a guard of their own, which holds the keys, too
 //! ([`super::rowguard`]). The messages and the rooms themselves are followed to where they went
 //! ([`super::drawn`]); they can be clicked at once where a window was that has gone.
@@ -48,7 +49,7 @@ const MOST: usize = 64;
 pub(super) const JUST_MOVED: Duration = Duration::from_millis(250);
 
 /// What the user is told where a part of a message was not taken because of it.
-pub(super) const CHAT_CHANGED: &str = "The chat just changed: please try again";
+pub(super) const CHAT_CHANGED: &str = "The chat just changed: try again";
 
 /// Something of a frame that can be clicked.
 struct Row {
@@ -107,7 +108,7 @@ impl Seen {
     pub(super) fn words_for_a_change(&self) -> &'static str {
         if self.is_of_a_call() {
             CALL_CHANGED
-        } else if names::in_message(self.id) {
+        } else if names::in_chat(self.id) {
             CHAT_CHANGED
         } else {
             JUST_CHANGED
@@ -142,9 +143,12 @@ impl<'a> Top<'a> {
     /// Whether a click that was meant for this must not be taken by `is`, which has come to its
     /// place.
     fn is_kept_from(self, is: Self) -> bool {
-        names::is_said_at_once(is.row.id)
-            || self.row.is_in_list()
-            || (is.row.is_in_list() && self.is_control())
+        self.row.is_in_list() || (is.row.is_in_list() && self.is_control())
+    }
+
+    /// The same where `is` belongs to the chat.
+    fn is_kept_from_chat(self, is: Self) -> bool {
+        names::is_said_at_once(self.row.id) || names::is_said_at_once(is.row.id)
     }
 
     /// Whether this is something in a window that a click does something with. Nobody aims at the
@@ -241,14 +245,15 @@ impl RowsSeen {
         if now != is.row.seen {
             return false;
         }
-        let moment = match names::in_message(id) {
-            true if names::is_said_at_once(id) => JUST_MOVED,
-            true => return true,
-            false => GUARD,
-        };
-        if now.is_none() && !is.in_window {
+        let in_chat = names::in_chat(id);
+        if !in_chat && now.is_none() && !is.in_window {
             return true;
         }
+        let moment = if in_chat { JUST_MOVED } else { GUARD };
+        let is_kept = |was: Top<'_>| match in_chat {
+            true => was.is_kept_from_chat(is),
+            false => was.is_kept_from(is),
+        };
         // Back from frame to frame: what was on top here?
         let mut later = Some(is);
         for frame in self
@@ -269,7 +274,7 @@ impl RowsSeen {
             }
             if let Some(was) = was
                 && !was.row.is_same(is.row)
-                && was.is_kept_from(is)
+                && is_kept(was)
             {
                 return false;
             }

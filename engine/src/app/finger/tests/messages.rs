@@ -4,6 +4,7 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use ratatui::layout::Rect;
 
 use super::*;
+use crate::app::calls::CALL_CHANGED;
 use crate::app::meant::Refused;
 use crate::app::rows_seen::{CHAT_CHANGED, JUST_MOVED};
 use crate::images::ImageStore;
@@ -655,7 +656,69 @@ fn a_tap_gives_no_vote_to_what_has_just_come_to_its_place() {
             assert!(seat.app.is_tap_meant(at, finger.touched.as_ref()));
             seat.tap(&finger);
             assert_eq!(seat.came().last().map(String::as_str), Some(done), "{what}");
+            // Who did now what that says would take it back.
+            assert_eq!(seat.toast(), None, "{what}");
         }
+    }
+}
+
+/// The answer that the user aims at slides away as the hand is on its way, and plain words or a link
+/// come there. The tap is for none of them, and the user is told, for they have missed the answer. A
+/// moment later a tap there is for what it is on.
+#[test]
+fn a_tap_where_an_answer_has_just_gone_is_told() {
+    let clock = GivenClock::start();
+    let is_answer = |hit| matches!(hit, HitId::PollAnswer(..));
+    let is_words = |hit| matches!(hit, HitId::Message(_));
+    let is_link = |hit| matches!(hit, HitId::Link(..));
+    let cases: [(&str, fn(HitId) -> bool); 2] =
+        [("words", is_words), ("https://example.org", is_link)];
+    for (body, is_next) in cases {
+        for by_finger in [true, false] {
+            let messages = [poll("1", &["yes", "no"]), said("2", body)];
+            // So many lines come that the next message stands where an answer was.
+            let moved = (1..8).find_map(|lines| {
+                let mut seat = Seat::in_chat(messages.to_vec());
+                clock.pass(JUST_MOVED);
+                let before = seat.app.hits.entries().to_vec();
+                let news = more("2", "3");
+                let body = vec!["news"; lines].join("\n");
+                seat.messages([&messages[..], &[Message { body, ..news }]].concat());
+                seat.draw();
+                let answers = before.iter().filter(|(_, hit)| is_answer(*hit));
+                let mut places = answers.flat_map(|(at, _)| at.positions());
+                let at = places.find(|at| seat.app.hits.at(at.x, at.y).is_some_and(is_next))?;
+                Some((seat, (at.x, at.y)))
+            });
+            let (mut seat, at) = moved.expect("it comes to where an answer stood");
+            seat.came();
+
+            let touch = |seat: &Seat| {
+                let mut finger = seat.down_at(at);
+                finger.touched = finger.touched.filter(|_| by_finger);
+                finger
+            };
+            let finger = touch(&seat);
+            assert!(!seat.app.is_tap_meant(at, finger.touched.as_ref()));
+            seat.tap(&finger);
+            assert_eq!(seat.came(), Came::new(), "{body}");
+            assert_eq!(seat.toast(), Some(CHAT_CHANGED), "{body}");
+
+            clock.pass(JUST_MOVED);
+            let finger = touch(&seat);
+            assert!(seat.app.is_tap_meant(at, finger.touched.as_ref()));
+            seat.tap(&finger);
+            assert_ne!(seat.toast(), Some(CHAT_CHANGED), "{body}");
+        }
+    }
+}
+
+/// On an upright phone each of these notices is there whole: one that is cut stays longer, and it ends
+/// with what to do.
+#[test]
+fn the_notice_of_a_change_fits_on_a_phone() {
+    for words in [CHAT_CHANGED, CALL_CHANGED, JUST_CHANGED] {
+        assert!(crate::text::width(words) <= 36, "{words}");
     }
 }
 

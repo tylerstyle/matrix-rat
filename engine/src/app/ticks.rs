@@ -55,10 +55,7 @@ impl App {
             since.elapsed() >= if long { TOAST_LONG_TIME } else { TOAST_TIME }
         });
         if over {
-            self.toast = None;
-            self.toast_truncated = false;
-            self.toast_room = None;
-            self.dirty = true;
+            self.hide_toast();
         }
         if self.images.tick() {
             self.dirty = true;

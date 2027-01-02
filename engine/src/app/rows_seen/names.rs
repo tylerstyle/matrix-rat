@@ -8,7 +8,7 @@ use std::mem::discriminant;
 
 use super::Row;
 use super::texts::{Parts, Texts};
-use crate::action::Action;
+use crate::action::{Action, Pane};
 use crate::app::App;
 use crate::app::voice::DraftKey;
 use crate::devices::Click as DevicesClick;
@@ -24,6 +24,11 @@ pub(super) fn in_message(hit: HitId) -> bool {
         hit,
         HitId::Reaction(..) | HitId::PollAnswer(..) | HitId::Link(..) | HitId::CopyCode(..)
     )
+}
+
+/// Whether this is the chat or something in it.
+pub(super) fn in_chat(hit: HitId) -> bool {
+    hit == HitId::Pane(Pane::Timeline) || hit.message().is_some()
 }
 
 /// Whether a click on this part of a message says something in the user's name at once.

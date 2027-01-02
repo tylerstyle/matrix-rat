@@ -204,6 +204,9 @@ impl App {
             Ok(hit) => hit,
             Err(why) => return self.refuse_click(why),
         };
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.click_is_taken();
+        }
         if self.menu_mouse(&mouse, hit) {
             return;
         }

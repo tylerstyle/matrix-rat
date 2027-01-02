@@ -160,7 +160,8 @@ you hold it down. Let go, and press again a moment later. A double click does no
 
 **A list in a window that has just changed** does not take a click for a moment, so that you never hit
 the wrong entry. Lists in which a key acts at once take no key then, either. An answer of a poll and a
-reaction wait, too, if something else stood there just before. The status line says so. Look, then try again.
+reaction wait, too, if something else stood there just before. And if one of them stood there just before, a click is
+not for what came after it. The status line says so. Look, then try again.
 
 ## Actions without a key
 
