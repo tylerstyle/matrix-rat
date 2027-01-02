@@ -2,7 +2,7 @@
 source: engine/src/ui/tests/help.rs
 expression: v
 ---
-" ╭ Keys · 1–11 of 134 ───── 1.9.7 ╮ "
+" ╭ Keys · 1–11 of 134 ───── 1.9.8 ╮ "
 "╭│ Everywhere                     │╮"
 "││  Tab         Next pane         ││"
 "││  Shift-Tab   Previous pane     ││"

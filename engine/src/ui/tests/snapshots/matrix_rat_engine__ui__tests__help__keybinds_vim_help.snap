@@ -2,7 +2,7 @@
 source: engine/src/ui/tests/help.rs
 expression: "render(&mut app, 100, 30)"
 ---
-"╭ ╭ Keys (vim) · 1–28 of 64 ─────────────────────────────────────────────────── matrix-rat 1.9.7 ╮─╮"
+"╭ ╭ Keys (vim) · 1–28 of 64 ─────────────────────────────────────────────────── matrix-rat 1.9.8 ╮─╮"
 "│ │ Everywhere                                    Room list (continued)                          │ │"
 "│ │  Tab         Next pane                         /           Find in this room                 │ │"
 "│ │  Shift-Tab   Previous pane                    Messages                                       │ │"
