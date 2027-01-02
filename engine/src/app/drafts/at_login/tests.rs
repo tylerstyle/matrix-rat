@@ -224,6 +224,44 @@ fn what_only_a_late_drafts_file_has_goes_above_what_was_written() {
     }
 }
 
+/// The worker went before it had told the store's draft, which by then was what the user had written
+/// in this run alone. They delete that. The same words are in the late file, by another run: nobody
+/// was told those.
+#[test]
+fn what_this_run_wrote_is_not_what_the_store_told_without_the_drafts_file() {
+    for at_quit in [false, true] {
+        let scope = ("!a:x".to_owned(), None);
+        let mut run = Run::not_logged_in(Store::default(), scope.clone());
+        run.app.drafts_file_was_read(ME, None);
+        run.log_in();
+        run.field("Thanks");
+        run.pause();
+        run.crash();
+        run.app.drafts_file_was_read(ME, None);
+        run.worker_is_back();
+        run.answer();
+        assert_eq!((run.composer(), run.held()), ("Thanks", "Thanks"));
+        run.field("");
+        run.pause();
+        assert_eq!(run.held(), "");
+        let file = [("Thanks", false)];
+        let mut left = Vec::new();
+        if at_quit {
+            left = run.quit_before_the_file_is_read(&file);
+        } else {
+            run.must_log_in_again();
+            run.finds_file(&file);
+            run.log_in();
+        }
+        run.work();
+        let left: Vec<(&str, bool)> = left.iter().map(|it| (&*it.0, it.1)).collect();
+        run.store.first.clear();
+        let mut next = Run::with_file(std::mem::take(&mut run.store), scope, &left);
+        next.answer();
+        assert_eq!(next.composer(), "Thanks", "{at_quit}");
+    }
+}
+
 /// A folder that did not answer is asked once more at the quit only for a run that has given the
 /// store something, or has something that nobody else has. Who has only looked does not wait.
 #[test]

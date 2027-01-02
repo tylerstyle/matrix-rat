@@ -404,7 +404,7 @@ impl Run {
     }
 
     /// The worker is there again, with the session of before.
-    fn worker_is_back(&mut self) {
+    pub(super) fn worker_is_back(&mut self) {
         let (handle, commands) = MatrixHandle::for_test();
         self.app.attach_worker(handle);
         self.commands = commands;

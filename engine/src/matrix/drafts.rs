@@ -61,7 +61,8 @@ fn above_written<'a>(stored: &'a str, written: &str) -> Option<&'a str> {
 }
 
 /// Whether `draft` is one of the texts `text` was put together from (a blank line between them), or it all.
-/// Blanks at the ends of either make no difference.
+/// Blanks at the ends of either make no difference. (Who has written the same words twice has them
+/// once by this: nobody can tell that from a draft that is there already.)
 pub fn holds(text: &str, draft: &str) -> bool {
     let (text, draft) = (text.trim(), draft.trim());
     if draft.is_empty() {

@@ -192,8 +192,6 @@ impl App {
         if !self.drafts.told.insert(scope.clone()) {
             return;
         }
-        let owner = self.user_id.as_deref();
-        self.offline_drafts.told_without_file(owner, &scope, &text);
         // (A tick, which may bring it, draws nothing by itself.)
         self.dirty = true;
         // What was written since the conversation was opened went below it into the store.
@@ -202,6 +200,7 @@ impl App {
         let written = self.drafts.stored.remove(&scope).unwrap_or_default();
         let unseen = without_written(&text, &written);
         let owner = self.user_id.as_deref();
+        self.offline_drafts.told_without_file(owner, &scope, unseen);
         self.offline_drafts.told_above(owner, &scope, &text);
         let open = self.draft_scope().as_ref() == Some(&scope);
         self.drafts
