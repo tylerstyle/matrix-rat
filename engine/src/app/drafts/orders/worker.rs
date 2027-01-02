@@ -1,6 +1,8 @@
 //! The worker, as far as drafts go: it does what the app told it, late or never, and the app hears of
 //! that in its own time.
 
+use std::collections::HashSet;
+
 use super::{Fate, World, saved, words_of};
 use crate::app::drafts::{App, Scope};
 use crate::format::Outgoing;
@@ -235,6 +237,14 @@ impl World {
                 if !self.app.drafts.told.contains(&scope) {
                     for own in self.texts_of(&scope) {
                         self.goes_on_below(text, &own);
+                    }
+                    // What is above the words that the user has written again may be a command by
+                    // itself, and no draft any more.
+                    let written = self.app.drafts.stored.get(&scope);
+                    let unseen = without_written(text, written.map_or("", String::as_str));
+                    if crate::upload::command_argument(unseen).is_some() {
+                        let words: HashSet<&str> = words_of(unseen).collect();
+                        self.only_open(|word| words.contains(word));
                     }
                 }
             }

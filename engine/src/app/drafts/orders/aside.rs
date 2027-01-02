@@ -9,6 +9,7 @@ use futures::FutureExt as _;
 
 use super::{Dice, Fate, World, listing, words_of};
 use crate::app::drafts::Scope;
+use crate::app::drafts::late::ME;
 use crate::matrix::waited::{CameBack, Found, Look, Note, Place, Stores, bring_back};
 use crate::matrix::{MatrixEvent, below_stored};
 
@@ -349,6 +350,12 @@ impl World {
             self.steps.push(format!("  gone: {names:?}"));
             let there = self.in_the_stores();
             let mut lost = words_in(gone.into_iter());
+            // Nobody can say any more that they came from there. If the drafts file has not been
+            // changed since, it is newer than they are for all a start can tell.
+            self.brought.retain(|word| !lost.contains(word));
+            if !self.app.offline_drafts.is_file_applied_for(ME) {
+                self.the_file_is_behind();
+            }
             lost.retain(|word| !there.contains(word));
             self.only_open(|word| lost.contains(word));
         }

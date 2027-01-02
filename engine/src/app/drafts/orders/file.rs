@@ -105,8 +105,10 @@ impl World {
             let scope = (draft.room_id.clone(), draft.thread.clone());
             let told = self.app.offline_drafts.told_meanwhile(ME, &scope).cloned();
             let mut here = self.store.get(&scope).cloned().unwrap_or_default();
+            // (A command, too: nothing but what an earlier run has replaced is not.)
             let ours = [self.texts_of(&scope).join(" "), here.clone()].join(" ");
-            let ours = words_of(&ours).any(|word| self.words[word].1 != Fate::Replaced);
+            let replaced = |word: &str| matches!(self.words.get(word), Some((_, Fate::Replaced)));
+            let ours = ours.split_whitespace().any(|word| !replaced(word));
             if told.is_some() || ours && self.app.offline_drafts.is_file_late_for(ME) {
                 for word in words_of(told.as_ref().unwrap_or(&here)) {
                     let fate = &mut self.words.get_mut(word).expect("a word").1;
@@ -115,6 +117,7 @@ impl World {
                     }
                 }
             }
+            let is_late = told.is_some();
             if let Some(told) = told {
                 if holds(&told, &draft.text) {
                     continue;
@@ -127,7 +130,8 @@ impl World {
             let confirmed: HashSet<&str> = words_of(confirmed.unwrap_or_default()).collect();
             let twice = words_of(&here);
             let twice = twice.filter(|word| words_of(&draft.text).any(|it| it == *word));
-            let twice = twice.filter(|word| !confirmed.contains(word));
+            // (A late file may have a later form of a draft that was told, and written on since.)
+            let twice = twice.filter(|word| is_late || !confirmed.contains(word));
             let twice: Vec<String> = twice.map(str::to_owned).collect();
             self.may_return.extend(twice.iter().cloned());
             self.may_double.extend(twice);
@@ -292,7 +296,7 @@ impl World {
     /// newer drafts than the file knows of. Its text takes the place of them, or goes below them,
     /// where an earlier form of it is there already. What a start has brought back from an older
     /// store is not of that run, and stays all the same.
-    fn the_file_is_behind(&mut self) {
+    pub(super) fn the_file_is_behind(&mut self) {
         let drafts = self.file.iter().flat_map(|file| &file.drafts);
         let (mut newer, mut twice) = (HashSet::new(), HashSet::new());
         for draft in drafts {
